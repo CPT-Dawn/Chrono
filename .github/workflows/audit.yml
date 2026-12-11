@@ -1,0 +1,36 @@
+name: bun audit
+
+# npm advisories for every package in bun.lock, dev tooling included: it
+# runs with deploy and store credentials. High and critical fail the run;
+# lower severities show up as Dependabot alerts. Also runs daily, because
+# a new advisory can land on an unchanged lockfile.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "37 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: bun audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # A fresh advisory should not block an unrelated pull request.
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      # Reads bun.lock alone; nothing is installed or run.
+      - run: bun audit --audit-level=high
