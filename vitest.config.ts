@@ -15,6 +15,8 @@ export default defineConfig({
     // Claude Code keeps other branches' worktrees here, with their own tests.
     exclude: [...configDefaults.exclude, '.claude/**'],
     environment: 'happy-dom',
+    // Tests on whole saved YouTube pages take up to 6 seconds on GitHub's runners.
+    testTimeout: 15_000,
     environmentOptions: { happyDOM: { url: 'https://www.youtube.com/' } },
     setupFiles: ['tests/harness/setup.ts'],
     // Vitest blanks CSS imports by default. Tests assert colours the viewer sees.
