@@ -4,6 +4,11 @@ name: bun audit
 # runs with deploy and store credentials. High and critical fail the run;
 # lower severities show up as Dependabot alerts. Also runs daily, because
 # a new advisory can land on an unchanged lockfile.
+#
+# The daily run (or a manual one) on main then tries to fix what it found: it
+# opens a PR with `bun audit fix`, which merges itself once the required
+# checks pass. The run stays red when no version in range fixes the advisory,
+# or when an earlier fix PR is still open.
 
 on:
   push:
@@ -23,6 +28,8 @@ jobs:
     timeout-minutes: 10
     # A fresh advisory should not block an unrelated pull request.
     continue-on-error: ${{ github.event_name == 'pull_request' }}
+    outputs:
+      fixed: ${{ steps.audit.outputs.fixed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,5 +39,68 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      # Reads bun.lock alone; nothing is installed or run.
-      - run: bun audit --audit-level=high
+      # The audit reads bun.lock alone. Only the fix installs packages, and
+      # this job's token can't write.
+      - name: Audit, and look for a fix on main
+        id: audit
+        env:
+          FIX: ${{ github.ref == 'refs/heads/main' && github.event_name != 'push' }}
+        run: |
+          if bun audit --audit-level=high; then exit 0; fi
+          [ "$FIX" = true ] || exit 1
+          bun audit fix || true
+          bun audit --audit-level=high
+          git diff --binary -- bun.lock ':(glob)**/package.json' > audit-fix.patch
+          [ -s audit-fix.patch ] || exit 1
+          echo "fixed=true" >> "$GITHUB_OUTPUT"
+
+      - if: steps.audit.outputs.fixed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit-fix
+          path: audit-fix.patch
+          retention-days: 7
+
+  fix:
+    name: Open the fix PR
+    needs: audit
+    if: needs.audit.outputs.fixed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      # A PR opened with GITHUB_TOKEN starts no workflows, so this job starts
+      # the required ones itself.
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: audit-fix
+          path: ${{ runner.temp }}
+
+      - name: Push the fix and queue its merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          open=$(gh pr list --head audit-fix --state open --json url --jq '.[0].url // ""')
+          git config user.name "github-actions[bot]"
+          git config user.email "ping@cptdawn.dev"
+          git switch -c audit-fix
+          git apply --index "$RUNNER_TEMP/audit-fix.patch"
+          git commit -m "fix(deps): patch what the daily audit found"
+          git push --force origin audit-fix
+          if [ -z "$open" ]; then
+            gh pr create --head audit-fix --base main \
+              --title "fix(deps): patch what the daily audit found" \
+              --body "\`bun audit fix\` for the advisories in $RUN_URL. It merges itself once the required checks pass."
+          fi
+          gh workflow run ci.yml --ref audit-fix
+          gh pr merge audit-fix --auto --squash
+          if [ -n "$open" ]; then
+            echo "::error::$open was still open from an earlier run. Its checks may be failing."
+            exit 1
+          fi
