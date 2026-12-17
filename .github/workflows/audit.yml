@@ -8,7 +8,7 @@ name: bun audit
 # The daily run (or a manual one) on main then tries to fix what it found: it
 # opens a PR with `bun audit fix`, which merges itself once the required
 # checks pass. The run stays red when no version in range fixes the advisory,
-# or when an earlier fix PR is still open.
+# or when the fix fails CI.
 
 on:
   push:
@@ -66,13 +66,15 @@ jobs:
     needs: audit
     if: needs.audit.outputs.fixed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 60
     permissions:
       contents: write
       pull-requests: write
-      # A PR opened with GITHUB_TOKEN starts no workflows, so this job starts
-      # the required ones itself.
+      # GITHUB_TOKEN's PRs start no CI, and a PR ignores the checks of a run
+      # started by hand. So this job starts CI on the fix, waits for it, and
+      # reports each job that passed as a commit status.
       actions: write
+      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -86,21 +88,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          open=$(gh pr list --head audit-fix --state open --json url --jq '.[0].url // ""')
           git config user.name "github-actions[bot]"
           git config user.email "ping@cptdawn.dev"
           git switch -c audit-fix
           git apply --index "$RUNNER_TEMP/audit-fix.patch"
           git commit -m "fix(deps): patch what the daily audit found"
           git push --force origin audit-fix
-          if [ -z "$open" ]; then
+          sha=$(git rev-parse HEAD)
+          if [ -z "$(gh pr list --head audit-fix --state open --json number --jq '.[].number')" ]; then
             gh pr create --head audit-fix --base main \
               --title "fix(deps): patch what the daily audit found" \
               --body "\`bun audit fix\` for the advisories in $RUN_URL. It merges itself once the required checks pass."
           fi
-          gh workflow run ci.yml --ref audit-fix
+
+          for workflow in ci.yml; do
+            gh workflow run "$workflow" --ref audit-fix
+            id=""
+            for _ in $(seq 30); do
+              id=$(gh run list --workflow "$workflow" --commit "$sha" --event workflow_dispatch --json databaseId --jq '.[0].databaseId // ""')
+              [ -z "$id" ] || break
+              sleep 4
+            done
+            [ -n "$id" ] || { echo "::error::$workflow did not start"; exit 1; }
+            gh run watch "$id" --exit-status --interval 15 > /dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" --paginate \
+              --jq '.jobs[] | select(.conclusion == "success") | [.name, .html_url] | @tsv' |
+              while IFS=$'\t' read -r name url; do
+                gh api "repos/$GITHUB_REPOSITORY/statuses/$sha" --silent \
+                  -f state=success -f context="$name" -f target_url="$url"
+              done
+          done
+
           gh pr merge audit-fix --auto --squash
-          if [ -n "$open" ]; then
-            echo "::error::$open was still open from an earlier run. Its checks may be failing."
-            exit 1
-          fi
