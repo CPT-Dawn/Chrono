@@ -1,0 +1,10 @@
+diff --git a/dist/index.js b/dist/index.js
+index 6ad123e..3a45ede 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1,3 +1,5 @@
++// cheerio-select 2 and css-select 5 still read these here; domutils 4 dropped them.
++export { hasChildren, isCDATA, isComment, isDocument, isTag, isText } from "domhandler";
+ export * from "./feeds.js";
+ export * from "./helpers.js";
+ export * from "./legacy.js";
