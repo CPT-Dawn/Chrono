@@ -17,7 +17,7 @@ export default defineConfig({
         test: {
           name: 'extension',
           // Claude Code keeps other branches' worktrees here, with their own tests.
-          exclude: [...configDefaults.exclude, '.claude/**', 'tests/release.test.ts'],
+          exclude: [...configDefaults.exclude, '.claude/**', 'tests/release*.test.ts'],
           environment: 'happy-dom',
           // Tests on whole saved YouTube pages take up to 6 seconds on GitHub's runners.
           testTimeout: 15_000,
@@ -32,7 +32,9 @@ export default defineConfig({
         // The release scripts, in Node.
         test: {
           name: 'release',
-          include: ['tests/release.test.ts'],
+          include: ['tests/release*.test.ts'],
+          // They run git and the workflow's own shell.
+          testTimeout: 30_000,
           environment: 'node',
         },
       },

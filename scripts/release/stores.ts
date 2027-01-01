@@ -5,7 +5,13 @@
  *
  *   bun scripts/release/stores.ts TAG DIRECTORY
  *     DIRECTORY holds the release's three zips. NOTES holds the release's text.
- *     RESEND=true sends a version the Chrome Web Store has rejected again.
+ *     RESEND=true sends a version again whose review the Chrome Web Store
+ *     rejected, or that was cancelled.
+ *
+ * Only packages that release.yml built on main leave here: GitHub attests to
+ * those, and anyone who can push could make a release of something else. A
+ * release built any other way stays out of the stores, and the run summary says
+ * so.
  *
  * A store without credentials is skipped and the run summary says so. What
  * needs the owner goes to the "problems" output, which the workflow turns into
@@ -14,9 +20,10 @@
  * https://developer.chrome.com/docs/webstore/using-api
  * https://mozilla.github.io/addons-server/topics/api/addons.html
  */
+import { execFileSync } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
 import { appendFileSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { compareVersions, type Config, NOTES_END, readConfig } from './release';
 
@@ -34,7 +41,7 @@ export interface Release {
   sourcesZip: Blob;
   /** The GitHub Release's text. */
   notes: string;
-  /** Send a version the Chrome Web Store has rejected again. */
+  /** Send a version again whose Chrome review was rejected or cancelled. */
   resend: boolean;
 }
 export type Http = (url: string, init?: RequestInit) => Promise<Response>;
@@ -81,8 +88,9 @@ export async function sendToChrome(
   if (compareVersions(submitted, version) >= 0) {
     if (state === 'PENDING_REVIEW') return { store: CHROME, ok: true, text: `${submitted} is in review.` };
     if (state === 'STAGED') return { store: CHROME, ok: false, text: `approved ${submitted}, which waits for a click on Publish in the [dashboard](${dashboard}).` };
-    if (state === 'REJECTED' && !release.resend) {
-      return { store: CHROME, ok: false, text: `rejected ${submitted}. The reason is in the [dashboard](${dashboard}) and in Google's email.` };
+    if (!release.resend) {
+      const what = state === 'REJECTED' ? `rejected ${submitted}. The reason is in Google's email and` : `no longer reviews ${submitted} (${state ?? 'no state'}). Look`;
+      return { store: CHROME, ok: false, text: `${what} in the [dashboard](${dashboard}). To send it again: \`gh workflow run release.yml -f tag=v${version}\`.` };
     }
   } else if (state === 'PENDING_REVIEW') {
     // The store reviews one version at a time, and this one replaces that one.
@@ -176,8 +184,13 @@ export async function sendToFirefox(
 }
 
 /** Runs one store's turn, so that one store's trouble never stops the other. */
-export async function attempt(store: string, missing: string[], send: () => Promise<Outcome>): Promise<Outcome> {
-  if (missing.length > 0) return { store, ok: true, text: `**not sent: no credentials.** Set ${missing.join(', ')} in the "stores" environment to turn this on.` };
+export async function attempt(store: string, credentials: Record<string, string | undefined>, send: () => Promise<Outcome>): Promise<Outcome> {
+  const names = Object.keys(credentials);
+  const missing = names.filter((name) => !credentials[name]);
+  if (missing.length === names.length) {
+    return { store, ok: true, text: `**not sent: no credentials.** Set ${missing.join(', ')} in the "stores" environment to turn this on.` };
+  }
+  if (missing.length > 0) return { store, ok: false, text: `not sent: ${missing.join(', ')} is missing in the "stores" environment.` };
   try {
     return await send();
   } catch (error) {
@@ -185,34 +198,74 @@ export async function attempt(store: string, missing: string[], send: () => Prom
   }
 }
 
-async function main([tag = '', directory = '']: string[], env: NodeJS.ProcessEnv) {
+export type Run = (command: string, args: string[]) => string;
+const execute: Run = (command, args) => execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+
+/**
+ * Why these packages must not go to a store, or null when they may. They have
+ * to be what release.yml built on main, and of the version the tag names.
+ */
+export function refusal(files: Record<'chrome' | 'firefox' | 'sources', string>, { version, notes, repo }: { version: string; notes: string; repo: string }, run: Run = execute): Outcome | null {
+  const store = 'Both stores';
+  for (const file of Object.values(files)) {
+    try {
+      run('gh', [
+        'attestation', 'verify', file,
+        '--repo', repo,
+        '--cert-identity', `https://github.com/${repo}/.github/workflows/release.yml@refs/heads/main`,
+        '--source-ref', 'refs/heads/main',
+        '--deny-self-hosted-runners',
+      ]);
+    } catch {
+      // A release this workflow wrote has to verify. Another one was built by hand.
+      return notes.includes(NOTES_END)
+        ? { store, ok: false, text: `got nothing: GitHub's attestation for ${basename(file)} did not verify. Someone may have replaced it, or GitHub did not answer: see this run's log.` }
+        : { store, ok: true, text: `**not sent: ${version} was not built by the release workflow on main**, and nothing else goes to the stores. The next release will.` };
+    }
+  }
+  for (const [kind, file] of Object.entries(files)) {
+    const holds = JSON.parse(run('unzip', ['-p', file, kind === 'sources' ? 'package.json' : 'manifest.json'])).version;
+    if (holds !== version) return { store, ok: false, text: `got nothing: ${basename(file)} holds version ${holds}, not ${version}.` };
+  }
+  return null;
+}
+
+export async function main([tag = '', directory = '']: string[], env: NodeJS.ProcessEnv, run: Run = execute, http: Http = fetch, wait = pause) {
   if (!/^v\d+\.\d+\.\d+$/.test(tag) || !directory) throw new Error('Usage: stores.ts vX.Y.Z DIRECTORY');
   const version = tag.slice(1);
-  const zip = (kind: string) => {
-    const { name } = JSON.parse(readFileSync('package.json', 'utf8'));
-    return new Blob([readFileSync(join(directory, `${name}-${version}-${kind}.zip`))], { type: 'application/zip' });
+  const config = readConfig();
+  const notes = env.NOTES ?? '';
+  const { name } = JSON.parse(readFileSync('package.json', 'utf8'));
+  const path = (kind: string) => join(directory, `${name}-${version}-${kind}.zip`);
+  const files = { chrome: path('chrome'), firefox: path('firefox'), sources: path('sources') };
+
+  const send = async () => {
+    const zip = (file: string) => new Blob([readFileSync(file)], { type: 'application/zip' });
+    const release: Release = {
+      version,
+      config,
+      chromeZip: zip(files.chrome),
+      firefoxZip: zip(files.firefox),
+      sourcesZip: zip(files.sources),
+      notes,
+      resend: env.RESEND === 'true',
+    };
+    const { CWS_PUBLISHER_ID, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT, AMO_JWT_ISSUER, AMO_JWT_SECRET } = env;
+    return [
+      await attempt(CHROME, { CWS_PUBLISHER_ID, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT }, () => {
+        if (!env.CWS_TOKEN) throw new Error('Google refused the sign-in: see the "Sign in to Google" step of this run.');
+        return sendToChrome(release, { token: env.CWS_TOKEN, publisherId: CWS_PUBLISHER_ID! }, http, wait);
+      }),
+      await attempt(FIREFOX, { AMO_JWT_ISSUER, AMO_JWT_SECRET }, () =>
+        sendToFirefox(release, { issuer: AMO_JWT_ISSUER!, secret: AMO_JWT_SECRET! }, http, wait),
+      ),
+    ];
   };
-  const release: Release = {
-    version,
-    config: readConfig(),
-    chromeZip: zip('chrome'),
-    firefoxZip: zip('firefox'),
-    sourcesZip: zip('sources'),
-    notes: env.NOTES ?? '',
-    resend: env.RESEND === 'true',
-  };
-  const missing = (...names: string[]) => names.filter((name) => !env[name]);
-  const outcomes = [
-    await attempt(CHROME, missing('CWS_PUBLISHER_ID', 'GCP_WORKLOAD_IDENTITY_PROVIDER', 'GCP_SERVICE_ACCOUNT'), () => {
-      if (!env.CWS_TOKEN) throw new Error('Google refused the sign-in: see the "Sign in to Google" step of this run.');
-      return sendToChrome(release, { token: env.CWS_TOKEN, publisherId: env.CWS_PUBLISHER_ID! });
-    }),
-    await attempt(FIREFOX, missing('AMO_JWT_ISSUER', 'AMO_JWT_SECRET'), () =>
-      sendToFirefox(release, { issuer: env.AMO_JWT_ISSUER!, secret: env.AMO_JWT_SECRET! }),
-    ),
-  ];
+  const refused = refusal(files, { version, notes, repo: config.repo }, run);
+  const outcomes = refused ? [refused] : await send();
+
   const lines = (list: Outcome[]) => list.map(({ store, text }) => `- ${store}: ${text}`).join('\n');
-  const summary = `## ${release.config.name} ${version} in the stores\n\n${lines(outcomes)}\n`;
+  const summary = `## ${config.name} ${version} in the stores\n\n${lines(outcomes)}\n`;
   console.log(summary);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summary);
   if (env.GITHUB_OUTPUT) {
