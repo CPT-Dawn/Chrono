@@ -33,6 +33,15 @@ describe('the release setup', () => {
     if (config.newsFile) expect(readRoot(config.newsFile)).toMatch(/^export const NEWS_VERSION = '\d+\.\d+\.\d+';$/m);
   });
 
+  it('has a checklist that gives the build its version before it makes the packages', () => {
+    const checklist = readRoot('docs/release/checklist.md');
+    for (const kind of ['major', 'permissions', 'browser versions', 'Release was deleted']) expect(checklist.slice(0, checklist.indexOf('\n## '))).toContain(kind);
+    const steps = checklist.slice(checklist.indexOf('\n## '));
+    const prepare = steps.indexOf('bun scripts/release/release.ts prepare <version> ');
+    expect(prepare).toBeGreaterThan(0);
+    expect(prepare).toBeLessThan(steps.search(/bun run (zip|package|build)/));
+  });
+
   it('pins every action to a commit, with its version alongside', () => {
     const uses = [...workflow.matchAll(/^\s*(?:- )?uses:\s*(.+)$/gm)].map((match) => match[1]!).filter((action) => !action.startsWith('./'));
     expect(uses.length).toBeGreaterThan(0);
@@ -280,6 +289,8 @@ exec node ${NODE.join(' ')} "${repo.scripts}/\${script#scripts/release/}" "$@"`,
       const result = commit({});
       expect(result.ok, result.log).toBe(true);
       expect(repo.git('log', '-1', '--format=%s').trim()).toBe('chore(release): 1.2.4');
+      // The owner's public address, as in every commit a workflow makes.
+      expect(repo.git('log', '-1', '--format=%an %ae %cn %ce').trim()).toBe('github-actions[bot] ping@cptdawn.dev github-actions[bot] ping@cptdawn.dev');
       expect(remote('release-next')).toBe(head());
       expect(output()).toEqual([`sha=${head()}`]);
     });

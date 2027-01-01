@@ -65,6 +65,32 @@ describe('the notes', () => {
     expect(notesFor([{ ...commit('ci: tidy up (#4)', body), outside: true }], 'App')).toContain('Internal changes only');
   });
 
+  it.each(['ci', 'release', 'test-pages', 'ci,build', 'store-video'])('leave out a fix or a feature for the repo itself, scoped %s', (scope) => {
+    for (const internal of [commit(`fix(${scope}): unzip for real (#4)`), commit('ci: tidy up (#4)', `* ci: tidy up\n\n* feat(${scope}): a fixed branch`)]) {
+      expect(notesFor([internal], 'App')).toContain('Internal changes only');
+      expect(hasNews([internal])).toBe(false);
+      expect(nextVersion('3.1.1', [internal], false).bump).toBe('patch');
+    }
+  });
+
+  it.each(['popup', 'stores', 'shorts-control', 'ci,popup'])('keep a fix scoped %s', (scope) => {
+    expect(notesFor([commit(`fix(${scope}): a stall`)], 'App')).toBe('### Fixed\n\n- A stall.');
+  });
+
+  // The message that brought this workflow to main, which can't change any more.
+  it('leave out the fix to the release workflow that its own commit lists', () => {
+    const body = ['ci(release): let the robots ship the boring versions', 'ci(release): ask the owner first and trust no stray zip', 'fix(release): unzip for real and let deleted tags rest'];
+    const commits = [commit('ci(release): let the robots ship the boring versions (#40)', body.map((line) => `* ${line}`).join('\n\n')), commit('fix(deps): patch ws')];
+    expect(notesFor(commits, 'App')).toBe('### Changed\n\n- Updated the libraries App is built with.');
+    expect(hasNews(commits)).toBe(false);
+  });
+
+  it('name from package.json and bun.lock only the libraries', () => {
+    const outside = { ...commit('ci: tidy up (#4)', '* fix: quote a glob\n\n* fix(deps): patch ws'), outside: true };
+    expect(notesFor([outside], 'App')).toBe('### Changed\n\n- Updated the libraries App is built with.');
+    expect(hasNews([outside, { ...commit('fix: quote a glob'), outside: true }])).toBe(false);
+  });
+
   it('name what came back and what went', () => {
     expect(notesFor([commit('Reapply "feat: a timer" (#9)')], 'App')).toBe('### Added\n\n- A timer.');
     expect(notesFor([commit('Revert "feat: a timer" (#9)')], 'App')).toBe('### Changed\n\n- Undone: a timer.');
@@ -514,9 +540,24 @@ describe('Firefox Add-ons', () => {
     ['unreviewed', true],
     ['disabled', false],
   ])('gets nothing when the version is %s', async (status, ok) => {
-    const shop = store({ [`GET ${versions}v1.3.0/`]: [{ file: { status } }] });
+    const shop = store({ [`GET ${versions}v1.3.0/`]: [{ id: 9, file: { status }, release_notes: { 'en-US': 'Added: a timer.' } }] });
     expect((await send(shop)).ok).toBe(ok);
     expect(shop.asked).toHaveLength(1);
+  });
+
+  it.each([
+    ['public', null],
+    ['unreviewed', null],
+    ['unreviewed', {}],
+    ['unreviewed', { 'en-US': '' }],
+  ])('gets the notes that an earlier run could not send, for a version that is %s with the notes %j', async (status, release_notes) => {
+    const replies = { [`GET ${versions}v1.3.0/`]: [{ id: 9, file: { status }, release_notes }] };
+    const shop = store({ ...replies, [`PATCH ${versions}9/`]: [{}] });
+    expect((await send(shop)).ok).toBe(true);
+    expect(JSON.parse(shop.asked.at(-1)!.init.body as string)).toEqual({ release_notes: { 'en-US': 'Added:\n\n- A timer.' } });
+    // As long as they don't arrive, this is not done.
+    const down = store({ ...replies, [`PATCH ${versions}9/`]: [new Response('down', { status: 503 })] });
+    await expect(send(down)).rejects.toThrow('answered 503');
   });
 
   it.each([401, 500, 503])('submits nothing when asking for the version answers %s', async (status) => {
@@ -546,7 +587,7 @@ describe('Firefox Add-ons', () => {
   });
 
   it('is asked with that token', async () => {
-    const shop = store({ [`GET ${versions}v1.3.0/`]: [{ file: { status: 'public' } }] });
+    const shop = store({ [`GET ${versions}v1.3.0/`]: [{ file: { status: 'public' }, release_notes: { 'en-US': 'Added: a timer.' } }] });
     await send(shop);
     expect((shop.asked[0]!.init.headers as Record<string, string>).Authorization).toMatch(/^JWT [\w-]+\.[\w-]+\.[\w-]+$/);
   });
@@ -595,7 +636,7 @@ describe('stores.ts', () => {
     const asked: string[] = [];
     const http: Http = async (url) => {
       asked.push(url);
-      return Response.json({ file: { status: 'public' } });
+      return Response.json({ file: { status: 'public' }, release_notes: { 'en-US': 'Fixed: a stall.' } });
     };
     const verified: string[][] = [];
     const run: Run = (command, args) => {

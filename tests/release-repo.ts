@@ -91,10 +91,6 @@ ${answer}`,
     ...process.env,
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_SYSTEM: '/dev/null',
-    GIT_AUTHOR_NAME: 't',
-    GIT_AUTHOR_EMAIL: 't@example.com',
-    GIT_COMMITTER_NAME: 't',
-    GIT_COMMITTER_EMAIL: 't@example.com',
     PATH: `${tools}:${process.env.PATH}`,
   };
   // Of the CI run these tests may be part of.
@@ -140,6 +136,8 @@ ${answer}`,
     },
   };
   git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 't');
+  git('config', 'user.email', 't@example.com');
   change('src/a.ts', '1', 'feat: begin');
   if (newsFile) change(newsFile, "export const NEWS_VERSION = '1.2.0';\n", 'feat: news');
   change('package.json', '{\n  "name": "app",\n  "version": "1.2.3"\n}\n', 'chore(release): 1.2.3');

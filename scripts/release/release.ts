@@ -38,7 +38,7 @@ export interface Commit {
   hash: string;
   subject: string;
   body: string;
-  /** It changes only package.json or bun.lock, so what a squash lists in its body is not in the extension. */
+  /** It changes only package.json or bun.lock, so nothing but its library updates is in the extension. */
   outside?: boolean;
 }
 export interface Config {
@@ -94,6 +94,12 @@ export function nextVersion(base: string, commits: Commit[], breaking: boolean):
   return { version: `${major}.${minor}.${patch + 1}`, bump: 'patch' };
 }
 
+/** Scopes of work on the repo itself, which users get nothing from. Only the first word counts, as in "test-pages". */
+const INTERNAL = new Set(
+  'agents audit bench build bun changelog ci dev docs e2e github harness lint readme reference release repo scorecard scripts spec store test tests tooling tools'.split(' '),
+);
+const isInternal = (scope: string) => scope.split(/[,/\s]+/).every((part) => INTERNAL.has(part.split('-')[0]!));
+
 /** One line of the notes. */
 interface Entry {
   section: 'Added' | 'Changed' | 'Fixed' | 'Libraries';
@@ -118,7 +124,7 @@ function entryOf(line: string): Entry | null {
   const { type, scope, text = quoted } = SUBJECT.exec(quoted)?.groups ?? {};
   const breaking = marksBreaking(line);
   if (scope?.startsWith('deps')) return { section: 'Libraries', text, breaking, feature: false };
-  if (type !== 'feat' && type !== 'fix' && type !== 'perf') return null;
+  if ((type !== 'feat' && type !== 'fix' && type !== 'perf') || (scope && isInternal(scope))) return null;
   if (!holds) return { section: 'Changed', text: `Undone: ${text}`, breaking, feature: false };
   const section = type === 'feat' ? 'Added' : type === 'fix' ? 'Fixed' : 'Changed';
   return { section, text, breaking, feature: type === 'feat' };
@@ -137,11 +143,14 @@ function squashedEntries({ body }: Commit): Entry[] {
 /**
  * What a commit brings users. Its subject speaks for it. The commits a squash
  * lists in its body count where the subject says nothing to users, and a
- * feature among them counts under any other subject than a feature's.
+ * feature among them counts under any other subject than a feature's. Git
+ * doesn't say which files each of those changed, so only their scopes tell
+ * what is internal.
  */
 function entriesOf(commit: Commit): Entry[] {
-  const subject = entryOf(commit.subject);
-  const squashed = commit.outside ? [] : squashedEntries(commit);
+  const ships = (entry: Entry | null): entry is Entry => entry !== null && (!commit.outside || entry.section === 'Libraries');
+  const [subject] = [entryOf(commit.subject)].filter(ships);
+  const squashed = squashedEntries(commit).filter(ships);
   const breaking = isBreaking(commit);
   if (subject && subject.section !== 'Libraries') {
     return [{ ...subject, breaking }, ...(subject.feature ? [] : squashed.filter(({ feature }) => feature))];
