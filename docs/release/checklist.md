@@ -1,10 +1,11 @@
 # Release checklist
 
-Patch and minor versions release themselves once their checks pass (`.github/workflows/release.yml`). Run this yourself before you approve a **major** version, whose run waits for you on GitHub. Do every check in both **Chrome** and **Firefox**, using the builds `bun run package` makes: load `.output/chrome-mv3` unpacked in `chrome://extensions`, and `.output/firefox-mv3/manifest.json` as a temporary add-on in `about:debugging`.
+Releases go out by themselves once their checks pass (`.github/workflows/release.yml`), except three kinds whose run waits on GitHub for the owner's approval: a **major** version, one whose manifest asks for other permissions, hosts, pages or browser versions, and one that brings back a version whose GitHub Release was deleted. Run this yourself before you approve one. Do every check in both **Chrome** and **Firefox**, using the builds `bun run package` makes: load `.output/chrome-mv3` unpacked in `chrome://extensions`, and `.output/firefox-mv3/manifest.json` as a temporary add-on in `about:debugging`.
 
 ## Before you start
 
 - [ ] `bun run typecheck` and `bun run test` pass.
+- [ ] While the run waits, the code still carries the last release's version. Check out the commit the run names and give it the new version yourself, as the run does after the approval: `bun scripts/release/release.ts prepare <version> /tmp/notes.md`, with the version from the run's summary (skip this for a tag that exists: check the tag out instead). Don't commit it, and undo it with `git restore .` at the end.
 - [ ] `bun run package` succeeds and `web-ext lint` reports 0 errors.
 - [ ] These seven chrono.cptdawn.dev URLs are live and go where they should:
   - [ ] https://chrono.cptdawn.dev/ (homepage)

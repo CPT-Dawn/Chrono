@@ -142,13 +142,28 @@ export async function sendToFirefox(
   const versions = `addon/${encodeURIComponent(config.firefoxId)}/versions/`;
   const hub = 'https://addons.mozilla.org/developers/addons';
 
+  // In a request of its own: the one that carries the source can't hold them.
+  const sendNotes = async (id: number) => {
+    const notes = firefoxNotes(release.notes);
+    if (!notes) return;
+    await api(`${versions}${id}/`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ release_notes: { 'en-US': notes } }),
+    });
+  };
+
   const existing = await http(`https://addons.mozilla.org/api/v5/addons/${versions}v${version}/`, {
     headers: { Authorization: `JWT ${firefoxToken(access.issuer, access.secret)}` },
   });
   if (existing.ok) {
-    const status = (await existing.json()).file?.status;
-    if (status === 'public') return { store: FIREFOX, ok: true, text: `${version} is live.` };
-    if (status === 'unreviewed') return { store: FIREFOX, ok: true, text: `${version} is in review.` };
+    const found = await existing.json();
+    const status = found.file?.status;
+    if (status === 'public' || status === 'unreviewed') {
+      // An earlier run may have stopped between the version and its notes.
+      if (!Object.values(found.release_notes ?? {}).some(Boolean)) await sendNotes(found.id);
+      return { store: FIREFOX, ok: true, text: `${version} is ${status === 'public' ? 'live' : 'in review'}.` };
+    }
     return { store: FIREFOX, ok: false, text: `rejected or disabled ${version}. The reason is in the [developer hub](${hub}) and in Mozilla's email. A version number can't be sent twice, so the fix goes out as the next release.` };
   }
   if (existing.status !== 404) throw new Error(`GET ${versions}v${version}/ answered ${existing.status}: ${(await existing.text()).slice(0, 1500)}`);
@@ -173,15 +188,7 @@ export async function sendToFirefox(
   submission.set('source', release.sourcesZip, 'sources.zip');
   submission.set('approval_notes', config.reviewerNotes);
   const created = await api(versions, { method: 'POST', body: submission });
-
-  const notes = firefoxNotes(release.notes);
-  if (notes) {
-    await api(`${versions}${created.id}/`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ release_notes: { 'en-US': notes } }),
-    });
-  }
+  await sendNotes(created.id);
   return { store: FIREFOX, ok: true, text: `${version} was sent for review.` };
 }
 

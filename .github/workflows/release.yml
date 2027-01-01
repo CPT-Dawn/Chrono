@@ -207,7 +207,7 @@ jobs:
           else
             bun scripts/release/release.ts prepare "$VERSION" "$RUNNER_TEMP/notes.md"
             git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git config user.email ping@cptdawn.dev
             git commit --quiet --all --message "chore(release): $VERSION"
           fi
           gh auth setup-git
