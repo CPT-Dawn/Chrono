@@ -1,0 +1,523 @@
+# Releases this extension by itself. Chrono, Reels-Flow and Shorts-Flow share
+# this file word for word; what differs is in scripts/release/config.json.
+#
+# Every Wednesday, and when started by hand, it builds main and compares the
+# packages with the last release's. If they differ, it works out the version
+# from the commits (feat: minor, a breaking change: major, the rest: patch),
+# runs CI on the release commit, builds it, moves main and the new tag to it,
+# and publishes the GitHub Release with GitHub's build attestation. Then it
+# sends the packages to both stores, and only ones with that attestation. A
+# release that a run tagged, but stopped before publishing, is finished first.
+#
+# A major version first waits for the owner's approval in the "major-release"
+# environment. So does any release whose manifest asks for other permissions,
+# hosts, pages or browser versions, and one that would bring back a version
+# whose GitHub Release is gone for any other reason than a stopped run. The
+# approval is for the commit it was asked for: if main has moved by then, the
+# run starts over and asks again.
+#
+# Every day it also asks the stores about the latest release: it sends what is
+# missing and opens an issue for what was rejected. To do that for any tag:
+#   gh workflow run release.yml -f tag=v1.2.3
+#
+# On a pull request that changes it, it rehearses: everything but the writes.
+name: Release
+
+on:
+  schedule:
+    - cron: "23 4 * * 3"
+    # The stores job's day-to-day check. Named again in the conditions below.
+    - cron: "41 7 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Send this existing release to the stores (v1.2.3). Empty: release what is waiting."
+        default: ""
+      dry_run:
+        description: "Rehearse: change and publish nothing"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/workflows/ci.yml"
+      - "scripts/release/**"
+
+permissions: {}
+
+# A major version can wait for its approval for days, and the daily store check
+# must not wait with it.
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || (github.event.schedule == '41 7 * * *' || inputs.tag) && 'stores' || 'main' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    if: github.event.schedule != '41 7 * * *' && !inputs.tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # how the run that tagged a version ended
+      statuses: read # and which one it was
+    outputs:
+      release: ${{ steps.compare.outputs.release }}
+      approval: ${{ steps.compare.outputs.approval }}
+      version: ${{ steps.plan.outputs.version }}
+      finish: ${{ steps.plan.outputs.finish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The versions CI uses. no-cache, package-manager-cache: a build that ships reads no cache,
+      # since any workflow run could have filled it.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Work out the version
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bun scripts/release/release.ts plan | tee -a "$GITHUB_OUTPUT"
+
+      - name: Go to the release to finish
+        if: steps.plan.outputs.finish == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: git checkout --quiet --detach "v$VERSION"
+
+      - run: bun install --frozen-lockfile
+
+      # Both still carry the last release's version, so they differ only when
+      # something that ships has changed.
+      - name: Compare the packages with the last release's
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.plan.outputs.base }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          BUMP: ${{ steps.plan.outputs.bump }}
+          FINISH: ${{ steps.plan.outputs.finish }}
+        run: |
+          mkdir "$RUNNER_TEMP/released" "$RUNNER_TEMP/built"
+          gh release download "v$BASE" --pattern '*-chrome.zip' --pattern '*-firefox.zip' --dir "$RUNNER_TEMP/released"
+          release=$FINISH
+          for browser in chrome firefox; do
+            bun run wxt build -b "$browser" --mv3
+            cp -R ".output/$browser-mv3" "$RUNNER_TEMP/built/$browser"
+            unzip -q "$RUNNER_TEMP"/released/*-"$browser.zip" -d "$RUNNER_TEMP/released/$browser"
+            diff -rq "$RUNNER_TEMP/released/$browser" "$RUNNER_TEMP/built/$browser" || release=true
+          done
+          reasons=$(bun scripts/release/release.ts approval "$VERSION" "$RUNNER_TEMP/released" "$RUNNER_TEMP/built")
+          approval=false
+          if [ -n "$reasons" ]; then approval=true; fi
+          { echo "release=$release"; echo "approval=$approval"; } >> "$GITHUB_OUTPUT"
+
+          if [ "$release" = false ]; then
+            echo "Nothing to release: the packages are the same as v$BASE's." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$FINISH" = true ]; then
+            echo "v$VERSION is tagged but has no GitHub Release. This run finishes it." >> "$GITHUB_STEP_SUMMARY"
+            bun scripts/release/release.ts notes "$VERSION" "$RUNNER_TEMP/notes.md"
+          else
+            echo "The packages have changed since v$BASE. Next: **$VERSION** ($BUMP)." >> "$GITHUB_STEP_SUMMARY"
+            bun scripts/release/release.ts prepare "$VERSION" "$RUNNER_TEMP/notes.md"
+          fi
+          if [ "$approval" = true ]; then printf '\n**It waits for your approval, because:**\n\n%s\n' "$reasons" >> "$GITHUB_STEP_SUMMARY"; fi
+          { echo; cat "$RUNNER_TEMP/notes.md"; } >> "$GITHUB_STEP_SUMMARY"
+
+  approve:
+    name: Approve ${{ needs.plan.outputs.version }}
+    needs: plan
+    if: needs.plan.outputs.release == 'true' && needs.plan.outputs.approval != 'false' && github.event_name != 'pull_request' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # GitHub asks its reviewer, in the app too, and gives up after 30 days.
+    environment: major-release
+    permissions:
+      actions: read
+    steps:
+      # An environment that lost its reviewer would let everything through.
+      - name: Check that someone had to approve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/major-release" --jq '[.protection_rules[] | select(.type == "required_reviewers")] | length')
+          if [ "$reviewers" = 0 ]; then
+            echo '::error::The "major-release" environment has no required reviewer. Add the owner in Settings > Environments.'
+            exit 1
+          fi
+
+  prepare:
+    name: Commit the release
+    needs: [plan, approve]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && !inputs.dry_run && needs.plan.outputs.release == 'true'
+      && (needs.plan.outputs.approval == 'false' || needs.approve.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write # start over when main has moved
+      statuses: read # which run tagged a version
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+
+      # No dependency is installed here: this job can write to the repo.
+      - name: Commit the version and its notes
+        id: commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          FINISH: ${{ needs.plan.outputs.finish }}
+        run: |
+          # The plan, and the owner's approval of it, are for this run's commit.
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "::notice::main has moved since $VERSION was planned, so the release starts over from there."
+            gh workflow run release.yml --ref main
+            exit 0
+          fi
+          if [ "$FINISH" = true ]; then
+            bun scripts/release/release.ts notes "$VERSION" "$RUNNER_TEMP/notes.md"
+            git checkout --quiet --detach "v$VERSION"
+          else
+            bun scripts/release/release.ts prepare "$VERSION" "$RUNNER_TEMP/notes.md"
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit --quiet --all --message "chore(release): $VERSION"
+          fi
+          gh auth setup-git
+          git push --force origin HEAD:refs/heads/release-next
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - if: steps.commit.outputs.sha
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes.md
+          if-no-files-found: error
+
+  checks:
+    name: Checks
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.outputs.sha }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      sha: ${{ needs.prepare.outputs.sha }}
+
+  build:
+    name: Build
+    needs: [plan, prepare]
+    if: >-
+      !cancelled() && (needs.prepare.outputs.sha
+      || needs.plan.result == 'success' && (github.event_name == 'pull_request' || inputs.dry_run))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # a rehearsal prepares the release here, as "prepare" does
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha && 'release-next' || '' }} # empty in a rehearsal: this commit
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check that this is the release
+        if: needs.prepare.outputs.sha
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Make the release's changes here, for a rehearsal
+        if: needs.prepare.outputs.sha == '' && needs.plan.outputs.finish != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          bun scripts/release/release.ts prepare "$VERSION" "$RUNNER_TEMP/notes.md"
+          git diff
+
+      - run: bun install --frozen-lockfile
+
+      - name: Build the packages
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          bun run wxt zip -b chrome --mv3
+          bun run wxt zip -b firefox --mv3
+          bun run web-ext lint -s .output/firefox-mv3
+          name=$(jq -r .name package.json)
+          mkdir "$RUNNER_TEMP/packages"
+          for kind in chrome firefox sources; do cp -v ".output/$name-$VERSION-$kind.zip" "$RUNNER_TEMP/packages"; done
+
+      # Firefox's reviewers do this, and reject a package that comes out different.
+      - name: Rebuild the Firefox package from its sources
+        run: |
+          mkdir "$RUNNER_TEMP/sources"
+          unzip -q .output/*-sources.zip -d "$RUNNER_TEMP/sources"
+          (cd "$RUNNER_TEMP/sources" && bun install --frozen-lockfile && bun run build:firefox)
+          diff -r .output/firefox-mv3 "$RUNNER_TEMP/sources/.output/firefox-mv3"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Tag and publish
+    needs: [plan, approve, prepare, checks, build]
+    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the tag, main and the release
+      statuses: write # CI's results, on the release commit
+      actions: write # read them, and start over when main has moved
+      id-token: write # the attestation
+      attestations: write
+    outputs:
+      tag: ${{ steps.push.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      TAG: v${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/release
+
+      # Asked again of the packages that ship, where no dependency has run.
+      - name: Check that the owner approved what needs it
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          APPROVED: ${{ needs.approve.result }}
+        run: |
+          mkdir "$RUNNER_TEMP/released" "$RUNNER_TEMP/built"
+          base=$(bun scripts/release/release.ts base "$VERSION")
+          gh release download "v$base" --pattern '*-chrome.zip' --pattern '*-firefox.zip' --dir "$RUNNER_TEMP/released"
+          for browser in chrome firefox; do
+            unzip -q "$RUNNER_TEMP"/released/*-"$browser.zip" -d "$RUNNER_TEMP/released/$browser"
+            unzip -q "$RUNNER_TEMP"/release/packages/*-"$browser.zip" -d "$RUNNER_TEMP/built/$browser"
+          done
+          reasons=$(bun scripts/release/release.ts approval "$VERSION" "$RUNNER_TEMP/released" "$RUNNER_TEMP/built")
+          if [ -n "$reasons" ] && [ "$APPROVED" != success ]; then
+            echo "::error::$VERSION needs the owner's approval and has none:"
+            echo "$reasons"
+            exit 1
+          fi
+
+      - name: Attest where the packages were built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release/packages/*.zip
+
+      # main takes a commit only with its required checks. CI ran on this one
+      # above, but GitHub files those results under the commit this run started
+      # from, so they are reported again on the commit they tested, once every
+      # one of them has passed.
+      - name: Move main and the tag to the release
+        id: push
+        run: |
+          gh auth setup-git
+          if [ "$(git ls-remote origin "refs/tags/$TAG" | cut -f1)" = "$SHA" ]; then
+            echo "$TAG is already there, from an earlier attempt."
+          else
+            git fetch --quiet origin main
+            if ! git merge-base --is-ancestor origin/main "$SHA"; then
+              echo "::notice::main has moved since $TAG was prepared, so the release starts over from there."
+              gh workflow run release.yml --ref main
+              exit 0
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --paginate |
+              jq -r '.jobs[] | select(.name | startswith("Checks / ")) | [.conclusion // "unfinished", (.name | ltrimstr("Checks / ")), .html_url] | @tsv' > "$RUNNER_TEMP/checks"
+            if ! [ -s "$RUNNER_TEMP/checks" ] || grep -qv $'^success\t' "$RUNNER_TEMP/checks"; then
+              echo "::error::$TAG can't go out: not every check passed on it."
+              cat "$RUNNER_TEMP/checks"
+              exit 1
+            fi
+            while IFS=$'\t' read -r _ name url; do
+              gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" --silent -f state=success -f context="$name" -f target_url="$url"
+            done < "$RUNNER_TEMP/checks"
+            git push --atomic origin "$SHA:refs/heads/main" "$SHA:refs/tags/$TAG" :refs/heads/release-next
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the GitHub Release
+        if: steps.push.outputs.tag
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # From an earlier attempt, which may have left it a draft.
+            gh release upload "$TAG" "$RUNNER_TEMP"/release/packages/*.zip --clobber
+          else
+            title="$(jq -r .name scripts/release/config.json) ${TAG#v}"
+            gh release create "$TAG" "$RUNNER_TEMP"/release/packages/*.zip --draft --verify-tag --title "$title" --notes-file "$RUNNER_TEMP/release/notes/notes.md"
+          fi
+          # From here on, a missing release was deleted: release.ts looks for this
+          # before it finishes one without asking.
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" --silent -f state=success -f context=Published -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          gh release edit "$TAG" --draft=false
+
+  stores:
+    name: Stores
+    needs: publish
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && !inputs.dry_run && github.event_name != 'pull_request'
+      && (needs.publish.outputs.tag || github.event.schedule == '41 7 * * *' || inputs.tag)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: stores
+    permissions:
+      contents: read
+      attestations: read # check where the packages were built
+      id-token: write # sign in to Google without a stored key
+    outputs:
+      problems: ${{ steps.send.outputs.problems }}
+      unset: ${{ steps.send.outputs.unset }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+
+      - name: Download the release
+        id: release
+        env:
+          TAG: ${{ needs.publish.outputs.tag || inputs.tag }}
+        run: |
+          tag=$(gh release view ${TAG:+"$TAG"} --json tagName --jq .tagName)
+          gh release download "$tag" --pattern '*.zip' --dir "$RUNNER_TEMP/release"
+          gh release view "$tag" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Sign in to Google
+        id: google
+        if: env.GCP_WORKLOAD_IDENTITY_PROVIDER && env.GCP_SERVICE_ACCOUNT
+        continue-on-error: true # the next step reports it, and still serves Firefox
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+          create_credentials_file: false
+
+      - name: Bring the stores up to date
+        id: send
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          RESEND: ${{ inputs.tag != '' && github.event_name == 'workflow_dispatch' }}
+          CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
+          CWS_TOKEN: ${{ steps.google.outputs.access_token }}
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          NOTES=$(cat "$RUNNER_TEMP/notes.md") bun scripts/release/stores.ts "$TAG" "$RUNNER_TEMP/release"
+
+  report:
+    name: Tell the owner
+    needs: [plan, approve, prepare, checks, build, publish, stores]
+    if: ${{ always() && github.ref == 'refs/heads/main' && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          result() { jq -r --arg job "$1" '.[$job].result' <<< "$NEEDS"; }
+
+          # report TITLE BODY: keeps one issue with TITLE open while BODY isn't empty.
+          report() {
+            export TITLE=$1
+            number=$(gh issue list --state open --limit 200 --json number,title --jq '[.[] | select(.title == env.TITLE)][0].number // empty')
+            if [ -z "$2" ]; then
+              if [ -n "$number" ]; then gh issue close "$number" --comment "Solved: $RUN_URL"; fi
+            elif [ -n "$number" ]; then
+              gh issue edit "$number" --body "$2"
+            else
+              gh issue create --title "$TITLE" --body "$2" --assignee "$OWNER"
+            fi
+          }
+
+          if [ "$(result plan)" != skipped ]; then
+            stopped=$(jq -r 'del(.stores) | [to_entries[] | select(.value.result | IN("failure", "cancelled")) | .key] | join(", ")' <<< "$NEEDS")
+            body=""
+            if [[ ", $stopped," == *", approve,"* ]]; then
+              body="[This run]($RUN_URL) was not approved, so nothing was released. Nothing else goes out until that version does: it asks again next Wednesday, or when you start the Release workflow. This closes itself once a release works."
+            elif [ -n "$stopped" ]; then
+              body="[This run]($RUN_URL) stopped before the release was finished, at: $stopped. Use *Re-run failed jobs* there: it goes on where it stopped. It also tries again next Wednesday. This closes itself once a release works."
+            fi
+            report "A release failed" "$body"
+          fi
+
+          case $(result stores) in
+            success)
+              report "A store needs you" "$(jq -r '.stores.outputs.problems // ""' <<< "$NEEDS")"
+              unset=$(jq -r '.stores.outputs.unset // ""' <<< "$NEEDS")
+              if [ -n "$unset" ]; then
+                unset+=$'\n\n'"Releases don't reach a store until its keys are [in the \"stores\" environment]($REPO_URL/settings/environments). This closes itself at the next daily check after that."
+              fi
+              report "A store has no keys yet" "$unset"
+              ;;
+            failure | cancelled) report "A store needs you" "[This run]($RUN_URL) stopped before it was done with the stores. It tries again tomorrow." ;;
+          esac

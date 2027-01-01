@@ -117,7 +117,7 @@ This writes three files to `.output/`, then runs `web-ext lint` on the Firefox b
 
 To rebuild the Firefox extension from the sources package (for Firefox Add-ons source review), run `bun install --frozen-lockfile && bun run build:firefox`. The result is in `.output/firefox-mv3`.
 
-Before a release, work through the [release checklist](docs/release/checklist.md). The store listing text is in [store-listing.md](docs/release/store-listing.md).
+Patch and minor versions [release themselves](.github/workflows/release.yml) every Wednesday when something that ships has changed. Before a major one, work through the [release checklist](docs/release/checklist.md). The store listing text is in [store-listing.md](docs/release/store-listing.md).
 
 </details>
 
