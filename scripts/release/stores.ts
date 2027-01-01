@@ -13,9 +13,9 @@
  * release built any other way stays out of the stores, and the run summary says
  * so.
  *
- * A store without credentials is skipped and the run summary says so. What
- * needs the owner goes to the "problems" output, which the workflow turns into
- * an issue. This needs no installed package, so no dependency runs near a key.
+ * A store without credentials is skipped, and named in the "unset" output. What
+ * else needs the owner goes to the "problems" output. The workflow turns each
+ * into an issue, and closes it when the output is empty again. This needs no installed package, so no dependency runs near a key.
  *
  * https://developer.chrome.com/docs/webstore/using-api
  * https://mozilla.github.io/addons-server/topics/api/addons.html
@@ -32,6 +32,8 @@ export interface Outcome {
   /** False when the owner has to do something. */
   ok: boolean;
   text: string;
+  /** None of its credentials are set. */
+  unset?: true;
 }
 export interface Release {
   version: string;
@@ -183,14 +185,17 @@ export async function sendToFirefox(
   return { store: FIREFOX, ok: true, text: `${version} was sent for review.` };
 }
 
-/** Runs one store's turn, so that one store's trouble never stops the other. */
-export async function attempt(store: string, credentials: Record<string, string | undefined>, send: () => Promise<Outcome>): Promise<Outcome> {
+/** What keeps a store from being used: some or all of its credentials are not set. */
+export function lacking(store: string, credentials: Record<string, string | undefined>): Outcome | null {
   const names = Object.keys(credentials);
   const missing = names.filter((name) => !credentials[name]);
-  if (missing.length === names.length) {
-    return { store, ok: true, text: `**not sent: no credentials.** Set ${missing.join(', ')} in the "stores" environment to turn this on.` };
-  }
-  if (missing.length > 0) return { store, ok: false, text: `not sent: ${missing.join(', ')} is missing in the "stores" environment.` };
+  if (missing.length === 0) return null;
+  if (missing.length < names.length) return { store, ok: false, text: `not sent: ${missing.join(', ')} is missing in the "stores" environment.` };
+  return { store, ok: true, unset: true, text: `**not sent: no credentials.** Set ${missing.join(', ')} in the "stores" environment to turn this on.` };
+}
+
+/** Runs one store's turn, so that one store's trouble never stops the other. */
+export async function attempt(store: string, send: () => Promise<Outcome>): Promise<Outcome> {
   try {
     return await send();
   } catch (error) {
@@ -239,6 +244,10 @@ export async function main([tag = '', directory = '']: string[], env: NodeJS.Pro
   const path = (kind: string) => join(directory, `${name}-${version}-${kind}.zip`);
   const files = { chrome: path('chrome'), firefox: path('firefox'), sources: path('sources') };
 
+  const { CWS_PUBLISHER_ID, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT, AMO_JWT_ISSUER, AMO_JWT_SECRET } = env;
+  const chromeLacks = lacking(CHROME, { CWS_PUBLISHER_ID, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT });
+  const firefoxLacks = lacking(FIREFOX, { AMO_JWT_ISSUER, AMO_JWT_SECRET });
+
   const send = async () => {
     const zip = (file: string) => new Blob([readFileSync(file)], { type: 'application/zip' });
     const release: Release = {
@@ -250,27 +259,31 @@ export async function main([tag = '', directory = '']: string[], env: NodeJS.Pro
       notes,
       resend: env.RESEND === 'true',
     };
-    const { CWS_PUBLISHER_ID, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT, AMO_JWT_ISSUER, AMO_JWT_SECRET } = env;
     return [
-      await attempt(CHROME, { CWS_PUBLISHER_ID, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT }, () => {
-        if (!env.CWS_TOKEN) throw new Error('Google refused the sign-in: see the "Sign in to Google" step of this run.');
-        return sendToChrome(release, { token: env.CWS_TOKEN, publisherId: CWS_PUBLISHER_ID! }, http, wait);
-      }),
-      await attempt(FIREFOX, { AMO_JWT_ISSUER, AMO_JWT_SECRET }, () =>
-        sendToFirefox(release, { issuer: AMO_JWT_ISSUER!, secret: AMO_JWT_SECRET! }, http, wait),
-      ),
+      chromeLacks ??
+        (await attempt(CHROME, async () => {
+          if (!env.CWS_TOKEN) throw new Error('Google refused the sign-in: see the "Sign in to Google" step of this run.');
+          return sendToChrome(release, { token: env.CWS_TOKEN, publisherId: CWS_PUBLISHER_ID! }, http, wait);
+        })),
+      firefoxLacks ??
+        (await attempt(FIREFOX, () => sendToFirefox(release, { issuer: AMO_JWT_ISSUER!, secret: AMO_JWT_SECRET! }, http, wait))),
     ];
   };
   const refused = refusal(files, { version, notes, repo: config.repo }, run);
-  const outcomes = refused ? [refused] : await send();
+  // Missing credentials are the owner's to set whatever this release is like.
+  const outcomes = refused ? [refused, chromeLacks, firefoxLacks].filter((outcome) => outcome !== null) : await send();
 
   const lines = (list: Outcome[]) => list.map(({ store, text }) => `- ${store}: ${text}`).join('\n');
   const summary = `## ${config.name} ${version} in the stores\n\n${lines(outcomes)}\n`;
   console.log(summary);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summary);
   if (env.GITHUB_OUTPUT) {
-    const end = randomUUID();
-    appendFileSync(env.GITHUB_OUTPUT, `problems<<${end}\n${lines(outcomes.filter(({ ok }) => !ok))}\n${end}\n`);
+    const output = (key: string, list: Outcome[]) => {
+      const end = randomUUID();
+      appendFileSync(env.GITHUB_OUTPUT!, `${key}<<${end}\n${lines(list)}\n${end}\n`);
+    };
+    output('problems', outcomes.filter(({ ok }) => !ok));
+    output('unset', outcomes.filter(({ unset }) => unset));
   }
 }
 

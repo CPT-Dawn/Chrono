@@ -4,9 +4,11 @@
  * them is in config.json. Used by .github/workflows/release.yml.
  *
  *   plan
- *     Prints base=, version=, bump= and finish= for GITHUB_OUTPUT. PUBLISHED
- *     holds the tags that have a GitHub Release. When the newest tag has none,
- *     an earlier run stopped halfway: finish=true, and version is that tag's.
+ *     Prints base=, version=, bump= and finish= for GITHUB_OUTPUT. base is the
+ *     last version with a GitHub Release. When a newer one is tagged without
+ *     one, finish=true and version is that tag's, if the run that tagged it
+ *     stopped halfway or nothing has changed since. Otherwise a newer version
+ *     takes over its changes.
  *   prepare VERSION NOTES_FILE
  *     Puts VERSION in package.json, CHANGELOG.md (if the repo keeps one) and
  *     the extension's news version (if it has one), and the GitHub Release's
@@ -14,13 +16,15 @@
  *   notes VERSION NOTES_FILE
  *     Only the text, for a version that is tagged already.
  *   base VERSION
- *     Prints the version VERSION follows.
+ *     Prints the version with a GitHub Release that VERSION follows.
  *   approval VERSION RELEASED BUILT
  *     Prints why the owner has to approve HEAD as VERSION, or nothing. Each
  *     directory holds the last and the new packages, unzipped, in chrome/ and
  *     firefox/.
  *
- * It needs no installed package, because the jobs that run it can write to the
+ * It reads the tags from git, and the releases and runs from GitHub with gh,
+ * which needs GH_TOKEN with read access to contents, actions and statuses. It
+ * needs no installed package, because the jobs that run it can write to the
  * repo. Commit messages are data here: git is run without a shell.
  */
 import { execFileSync } from 'node:child_process';
@@ -34,6 +38,8 @@ export interface Commit {
   hash: string;
   subject: string;
   body: string;
+  /** It changes only package.json or bun.lock, so what a squash lists in its body is not in the extension. */
+  outside?: boolean;
 }
 export interface Config {
   name: string;
@@ -47,9 +53,12 @@ export interface Config {
 
 /** What goes into the packages. A commit that touches none of it is left out. */
 const SOURCE = ['src', 'public', 'wxt.config.ts'];
-const SHIPPED = [...SOURCE, 'patches', 'package.json', 'bun.lock'];
+const CODE = [...SOURCE, 'patches'];
+const SHIPPED = [...CODE, 'package.json', 'bun.lock'];
 /** Ends the part of a GitHub Release's text that Firefox Add-ons gets too. */
 export const NOTES_END = '<!-- end of notes -->';
+/** The commit status release.yml sets just before it publishes a release. It stays when the release is deleted. */
+const PUBLISHED_STATUS = 'Published';
 const SUBJECT = /^(?<type>[a-z]+)(?:\((?<scope>[^)]*)\))?(?<breaking>!)?: (?<text>.+)$/;
 const VERSION = /^\d+\.\d+\.\d+$/;
 
@@ -71,7 +80,7 @@ export function compareVersions(a: string, b: string): number {
  * One marker too many costs the owner a tap. One missed ships a major unasked.
  */
 export const marksBreaking = (message: string) =>
-  /[\w)]!(\([^)\n]*\))?:/.test(message) || /\bBREAKING\b/.test(message);
+  /[\w)]!(\([^)\n]*\))?:/.test(message) || /\bBREAKING\b/.test(message) || /\bbreaking(?:[ -]changes?\b|[*_]*:)/i.test(message);
 
 const isBreaking = ({ subject, body }: Commit) => marksBreaking(`${subject}\n${body}`);
 
@@ -79,36 +88,81 @@ const isBreaking = ({ subject, body }: Commit) => marksBreaking(`${subject}\n${b
 export function nextVersion(base: string, commits: Commit[], breaking: boolean): { version: string; bump: Bump } {
   const [major, minor, patch] = base.split('.').map(Number) as [number, number, number];
   if (breaking) return { version: `${major + 1}.0.0`, bump: 'major' };
-  if (commits.some(({ subject }) => SUBJECT.exec(subject)?.groups?.type === 'feat')) {
+  if (commits.some((commit) => entriesOf(commit).some(({ feature }) => feature))) {
     return { version: `${major}.${minor + 1}.0`, bump: 'minor' };
   }
   return { version: `${major}.${minor}.${patch + 1}`, bump: 'patch' };
 }
 
-/** Where the changelog puts a commit, or null when a user gets nothing from it. */
-function sectionOf(commit: Commit): 'Added' | 'Changed' | 'Fixed' | 'Libraries' | null {
-  const { type, scope } = SUBJECT.exec(commit.subject)?.groups ?? {};
-  if (scope?.startsWith('deps')) return 'Libraries';
-  if (type === 'feat') return 'Added';
-  if (type === 'fix') return 'Fixed';
-  return type === 'perf' || isBreaking(commit) ? 'Changed' : null;
+/** One line of the notes. */
+interface Entry {
+  section: 'Added' | 'Changed' | 'Fixed' | 'Libraries';
+  text: string;
+  breaking: boolean;
+  /** It adds a feature, which makes a minor release. */
+  feature: boolean;
+}
+
+/** The message that 'Revert "..."' and 'Reapply "..."' quote, and whether its change is in after them. */
+function unquote(subject: string): { quoted: string; holds: boolean } {
+  let [quoted, holds] = [subject, true];
+  for (let match; (match = /^(Revert|Reapply) "(.+)"(?: \(#\d+\))?$/.exec(quoted)); quoted = match[2]!) {
+    if (match[1] === 'Revert') holds = !holds;
+  }
+  return { quoted, holds };
+}
+
+/** What a message's first line brings users, or null when that is nothing. */
+function entryOf(line: string): Entry | null {
+  const { quoted, holds } = unquote(line);
+  const { type, scope, text = quoted } = SUBJECT.exec(quoted)?.groups ?? {};
+  const breaking = marksBreaking(line);
+  if (scope?.startsWith('deps')) return { section: 'Libraries', text, breaking, feature: false };
+  if (type !== 'feat' && type !== 'fix' && type !== 'perf') return null;
+  if (!holds) return { section: 'Changed', text: `Undone: ${text}`, breaking, feature: false };
+  const section = type === 'feat' ? 'Added' : type === 'fix' ? 'Fixed' : 'Changed';
+  return { section, text, breaking, feature: type === 'feat' };
+}
+
+/** What a squash lists in its body, one commit a line, without what a later line takes back. */
+function squashedEntries({ body }: Commit): Entry[] {
+  const last = new Map<string, Entry | null>();
+  for (const line of body.split('\n').map((text) => text.replace(/^[*-] /, '').trim())) {
+    const { quoted, holds } = unquote(line);
+    if (holds || last.has(quoted)) last.set(quoted, holds ? entryOf(quoted) : null);
+  }
+  return [...last.values()].filter((entry) => entry !== null);
+}
+
+/**
+ * What a commit brings users. Its subject speaks for it. The commits a squash
+ * lists in its body count where the subject says nothing to users, and a
+ * feature among them counts under any other subject than a feature's.
+ */
+function entriesOf(commit: Commit): Entry[] {
+  const subject = entryOf(commit.subject);
+  const squashed = commit.outside ? [] : squashedEntries(commit);
+  const breaking = isBreaking(commit);
+  if (subject && subject.section !== 'Libraries') {
+    return [{ ...subject, breaking }, ...(subject.feature ? [] : squashed.filter(({ feature }) => feature))];
+  }
+  const entries = subject ? [subject, ...squashed] : squashed;
+  if (breaking && !entries.some((entry) => entry.breaking)) {
+    entries.unshift({ section: 'Changed', text: SUBJECT.exec(commit.subject)?.groups?.text ?? commit.subject, breaking, feature: false });
+  }
+  return entries;
 }
 
 /** Whether these commits bring users something new or fixed, and not only library updates. */
-export const hasNews = (commits: Commit[]) =>
-  commits.some((commit) => !['Libraries', null].includes(sectionOf(commit)));
+export const hasNews = (commits: Commit[]) => commits.some((commit) => entriesOf(commit).some(({ section }) => section !== 'Libraries'));
 
 /** The changelog entry for these commits, in Keep a Changelog's sections. */
 export function notesFor(commits: Commit[], name: string): string {
   const sections: Record<'Added' | 'Changed' | 'Fixed', string[]> = { Added: [], Changed: [], Fixed: [] };
   let libraries = false;
-  for (const commit of commits) {
-    const section = sectionOf(commit);
-    if (section === 'Libraries') libraries = true;
-    else if (section) {
-      const text = SUBJECT.exec(commit.subject)?.groups?.text ?? commit.subject;
-      sections[section].push(`- ${isBreaking(commit) ? '**Breaking:** ' : ''}${sentence(text)}`);
-    }
+  for (const { section, text, breaking } of commits.flatMap(entriesOf)) {
+    if (section === 'Libraries' && !breaking) libraries = true;
+    else sections[section === 'Libraries' ? 'Changed' : section].push(`- ${breaking ? '**Breaking:** ' : ''}${sentence(text)}`);
   }
   if (libraries) sections.Changed.push(`- Updated the libraries ${name} is built with.`);
   const written = Object.entries(sections).filter(([, lines]) => lines.length > 0);
@@ -122,11 +176,14 @@ function sentence(text: string): string {
   return plain.charAt(0).toUpperCase() + plain.slice(1) + (/[.!?]$/.test(plain) ? '' : '.');
 }
 
-/** CHANGELOG.md with an entry for version above base's, and its compare link. */
-export function addToChangelog(changelog: string, entry: { version: string; base: string; date: string; notes: string; repo: string }): string {
-  const { version, base, date, notes, repo } = entry;
-  const heading = `## [${base}]`;
-  const link = `[${base}]: `;
+/** CHANGELOG.md with an entry for version above its newest one, latest, and a link that compares it with base. */
+export function addToChangelog(
+  changelog: string,
+  entry: { version: string; base: string; latest: string; date: string; notes: string; repo: string },
+): string {
+  const { version, base, latest, date, notes, repo } = entry;
+  const heading = `## [${latest}]`;
+  const link = `[${latest}]: `;
   for (const anchor of [heading, link]) {
     if (!changelog.includes(`\n${anchor}`)) throw new Error(`CHANGELOG.md has no line starting "${anchor}", so the ${version} entry has no place. Add it.`);
   }
@@ -140,7 +197,10 @@ export function releaseBody(notes: string, { base, version, repo }: { base: stri
   return `${notes}\n\n${NOTES_END}\n\nGitHub built these packages and attests to it: \`gh attestation verify FILE --repo ${repo}\`.\n\n**Full Changelog**: https://github.com/${repo}/compare/v${base}...v${version}\n`;
 }
 
-const git = (...args: string[]) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+const read = (command: string, args: string[]) =>
+  execFileSync(command, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'] });
+const git = (...args: string[]) => read('git', args);
+const gh = (...args: string[]) => read('gh', args);
 
 /** The commits in range, without merges, that touch paths. Without paths: all of them, merges too. */
 function log(range: string, paths: string[] = []): Commit[] {
@@ -154,29 +214,42 @@ function log(range: string, paths: string[] = []): Commit[] {
     });
 }
 
-/** Leaves out each commit that a later one takes back whole, by hash or by pull request, and the revert. */
+/**
+ * The commits, newest first, whose changes are still in. One that takes another
+ * back whole, by hash or by pull request, undoes what that one did: so the
+ * revert of a revert puts the first commit back, under the later one's hash.
+ */
 export function withoutReverted(commits: Commit[]): Commit[] {
-  const gone = new Set<Commit>();
-  for (const commit of commits) {
-    if (gone.has(commit)) continue;
-    const reverted = [...commit.body.matchAll(/^(?:This reverts commit ([0-9a-f]{7,40})|Reverts [\w./-]*#(\d+))\.?$/gm)].flatMap(([, hash, pull]) =>
-      commits.filter((other) => (hash ? other.hash.startsWith(hash) : other.subject.endsWith(`(#${pull})`))),
+  const did = new Map<Commit, { added: Commit[]; removed: Commit[] }>();
+  const live = new Map<string, Commit>(); // by the hash each was first made under
+  for (const commit of [...commits].reverse()) {
+    const targets = [...commit.body.matchAll(/^(?:This reverts commit ([0-9a-f]{7,40})|Reverts [\w./-]*#(\d+))\.?$/gm)].flatMap(([, hash, pull]) =>
+      [...did.keys()].filter((other) => (hash ? other.hash.startsWith(hash) : other.subject.endsWith(`(#${pull})`))),
     );
-    if (reverted.length > 0) for (const each of [commit, ...reverted]) gone.add(each);
+    const removed = targets.flatMap((target) => did.get(target)!.added);
+    const added = targets.length > 0 ? targets.flatMap((target) => did.get(target)!.removed) : [commit];
+    did.set(commit, { added, removed });
+    for (const { hash } of removed) live.delete(hash);
+    for (const each of added) {
+      live.delete(each.hash);
+      live.set(each.hash, { ...each, hash: commit.hash });
+    }
   }
-  return commits.filter((commit) => !gone.has(commit));
+  return [...live.values()].reverse();
 }
 
 /** The commits from base to end that the release's users get something from. */
 function readCommits(base: string, end: string): Commit[] {
   const range = `v${base}..${end}`;
+  const hashes = (within: string, paths: string[]) => new Set(log(within, paths).map(({ hash }) => hash));
   // Where the source was last the same as base's, every change to it before
   // came to nothing (a feature added and taken out again).
   const unchanged = (hash: string) => git('diff', '--name-only', `v${base}`, hash, '--', ...SOURCE) === '';
   const start = git('rev-list', '--first-parent', range).split('\n').filter(Boolean).find(unchanged) ?? `v${base}`;
-  const undone = new Set(log(`v${base}..${start}`, SOURCE).map(({ hash }) => hash));
-  return withoutReverted(
-    log(range, SHIPPED).filter((commit) => !undone.has(commit.hash) || sectionOf(commit) === 'Libraries'),
+  const undone = hashes(`v${base}..${start}`, SOURCE);
+  const code = hashes(range, CODE);
+  return withoutReverted(log(range, SHIPPED).map((commit) => ({ ...commit, outside: !code.has(commit.hash) }))).filter(
+    (commit) => !undone.has(commit.hash) || entriesOf(commit).some(({ section }) => section === 'Libraries'),
   );
 }
 
@@ -195,27 +268,66 @@ const releasedVersions = () =>
     .filter((version) => VERSION.test(version))
     .sort((a, b) => compareVersions(b, a));
 
-/** The version that version follows. */
-function baseOf(version: string): string {
-  const base = releasedVersions().find((released) => compareVersions(released, version) < 0);
-  if (!base) throw new Error(`No release before ${version} is part of this branch. Fetch the tags, or release the first version by hand.`);
+/** The versions with a published GitHub Release. A draft is not one. */
+function publishedVersions(): string[] {
+  const releases: { tagName: string; isDraft: boolean }[] = JSON.parse(gh('release', 'list', '--limit', '1000', '--json', 'tagName,isDraft'));
+  return releases.filter(({ isDraft }) => !isDraft).map(({ tagName }) => tagName.slice(1));
+}
+
+/** The published version that version follows, or the newest one. */
+function baseOf(version?: string): string {
+  const published = publishedVersions();
+  const base = releasedVersions().find((each) => published.includes(each) && (!version || compareVersions(each, version) < 0));
+  if (!base) throw new Error(`No GitHub Release${version ? ` before ${version}` : ''} is part of this branch. Fetch the tags, or release the first version by hand.`);
   return base;
 }
 
-/** published: the tags with a GitHub Release. Without it, every tag counts as released. */
-function plan(published?: string[]) {
+/**
+ * Whether the run that tagged version failed or was cancelled before it
+ * published it. Only then is it sure that a missing release is missing by
+ * accident: otherwise someone may have deleted it, for what is in it.
+ *
+ * release.yml puts CI's results on the commit just before it tags it, and they
+ * link to that run.
+ */
+function stoppedBeforePublishing(version: string): boolean {
+  const { repo } = readConfig();
+  const sha = git('rev-parse', `v${version}^{commit}`).trim();
+  const planned = git('rev-parse', `${sha}^`).trim();
+  const statuses = gh('api', `repos/${repo}/commits/${sha}/statuses?per_page=100`, '--paginate', '--jq', '.[] | [.context, .target_url // ""] | @tsv')
+    .split('\n')
+    .map((line) => line.split('\t'));
+  if (statuses.some(([context]) => context === PUBLISHED_STATUS)) return false;
+  const runs = new Set(statuses.map(([, url = '']) => /\/actions\/runs\/(\d+)\//.exec(url)?.[1]).filter((id) => id !== undefined));
+  return [...runs].some((id) => {
+    // This run, started again after it stopped.
+    if (id === process.env.GITHUB_RUN_ID) return true;
+    const run = JSON.parse(gh('api', `repos/${repo}/actions/runs/${id}`));
+    return (
+      run.path.split('@')[0] === '.github/workflows/release.yml' &&
+      run.head_branch === 'main' &&
+      run.head_sha === planned &&
+      ['failure', 'cancelled', 'timed_out'].includes(run.conclusion)
+    );
+  });
+}
+
+function plan() {
   const [latest] = releasedVersions();
   if (!latest) throw new Error('No vX.Y.Z tag is part of this branch. Fetch the tags, or release the first version by hand.');
   const current = JSON.parse(readFileSync('package.json', 'utf8')).version;
   if (current !== latest) {
     throw new Error(`package.json says ${current}, but the last release is v${latest}. Set it back to ${latest}: the release workflow changes the version itself.`);
   }
-  const finish = published !== undefined && !published.includes(`v${latest}`);
-  const base = finish ? baseOf(latest) : latest;
+  const base = baseOf();
+  const finish = base !== latest && (stoppedBeforePublishing(latest) || readCommits(latest, 'HEAD').length === 0);
   const end = finish ? `v${latest}` : 'HEAD';
   const commits = readCommits(base, end);
   const next = nextVersion(base, commits, readBreaking(base, end).length > 0);
-  return { base, commits, finish, ...next, version: finish ? latest : next.version };
+  if (finish) next.version = latest;
+  // latest is taken, by a tag without a release.
+  else if (compareVersions(next.version, latest) <= 0) next.version = nextVersion(latest, [], false).version;
+  return { base, latest, commits, finish, ...next };
 }
 
 const writeNotes = (file: string, version: string, base: string, notes: string, { repo }: Config) =>
@@ -227,17 +339,17 @@ function prepare(version: string, notesFile: string) {
   if (planned.version !== version) {
     throw new Error(`These commits make ${planned.version}, not ${version}: main has changed since the plan. Run the workflow again.`);
   }
-  const { base, commits } = planned;
+  const { base, latest, commits } = planned;
   const notes = notesFor(commits, config.name);
   const manifest = readFileSync('package.json', 'utf8');
-  writeFileSync('package.json', manifest.replace(`"version": "${base}"`, `"version": "${version}"`));
+  writeFileSync('package.json', manifest.replace(`"version": "${latest}"`, `"version": "${version}"`));
   if (config.newsFile && hasNews(commits)) {
     writeFileSync(config.newsFile, withNewsVersion(readFileSync(config.newsFile, 'utf8'), version));
   }
   if (existsSync('CHANGELOG.md')) {
     const date = new Date().toISOString().slice(0, 10);
     const changelog = readFileSync('CHANGELOG.md', 'utf8');
-    writeFileSync('CHANGELOG.md', addToChangelog(changelog, { version, base, date, notes, repo: config.repo }));
+    writeFileSync('CHANGELOG.md', addToChangelog(changelog, { version, base, latest, date, notes, repo: config.repo }));
   }
   writeNotes(notesFile, version, base, notes, config);
 }
@@ -249,23 +361,29 @@ export function withNewsVersion(module: string, version: string): string {
   return module.replace(line, version);
 }
 
-/** What a manifest lets the extension reach, in an order that doesn't matter. */
+/** What a manifest lets the extension reach, who can reach it, and the browsers it runs in, in an order that doesn't matter. */
 function access(manifest: any): Record<string, unknown> {
   const sorted = (list: unknown[] = []) => list.map((each) => JSON.stringify(each)).sort();
-  const scripts = (manifest.content_scripts ?? []).map(({ js, css, run_at, ...reach }: any) =>
-    Object.fromEntries(Object.entries(reach).sort().map(([key, value]) => [key, Array.isArray(value) ? [...value].sort() : value])),
-  );
+  const inOrder = (object: object) =>
+    Object.fromEntries(Object.entries(object).sort().map(([key, value]) => [key, Array.isArray(value) ? [...value].sort() : value]));
+  const scripts = (manifest.content_scripts ?? []).map(({ js, css, run_at, ...reach }: any) => inOrder(reach));
+  const { gecko, gecko_android: android } = manifest.browser_specific_settings ?? {};
   return {
     permissions: sorted(manifest.permissions),
     optional_permissions: sorted(manifest.optional_permissions),
     host_permissions: sorted(manifest.host_permissions),
     optional_host_permissions: sorted(manifest.optional_host_permissions),
     content_scripts: sorted(scripts),
-    data_collection_permissions: manifest.browser_specific_settings?.gecko?.data_collection_permissions ?? null,
+    // Which pages, extensions and apps can reach the extension.
+    externally_connectable: manifest.externally_connectable ? inOrder(manifest.externally_connectable) : null,
+    web_accessible_resources: sorted((manifest.web_accessible_resources ?? []).map(inOrder)),
+    data_collection_permissions: gecko?.data_collection_permissions ?? null,
+    minimum_chrome_version: manifest.minimum_chrome_version ?? null,
+    firefox_versions: inOrder({ min: gecko?.strict_min_version, max: gecko?.strict_max_version, android }),
   };
 }
 
-/** What the new manifest can reach that the released one couldn't, or no longer can. */
+/** What of that differs between the released manifest and the new one. */
 export function accessChanges(released: unknown, built: unknown): string[] {
   const [before, after] = [access(released), access(built)];
   return Object.keys(after)
@@ -277,6 +395,15 @@ function approvalReasons(version: string, released: string, built: string): stri
   const base = baseOf(version);
   const reasons = readBreaking(base, 'HEAD').map(({ hash, subject }) => `${hash.slice(0, 7)} says it breaks something: ${subject}`);
   if (reasons.length === 0 && version.split('.')[0] !== base.split('.')[0]) reasons.push(`${version} is a major version after ${base}`);
+  const published = publishedVersions();
+  for (const tagged of releasedVersions()) {
+    if (compareVersions(tagged, base) <= 0 || compareVersions(tagged, version) > 0 || published.includes(tagged) || stoppedBeforePublishing(tagged)) continue;
+    reasons.push(
+      tagged === version
+        ? `v${tagged} is tagged but has no GitHub Release, and its run didn't stop before publishing one. If you deleted it for a fault, don't approve: the next change to the extension asks to go out as a newer version instead`
+        : `v${tagged} is tagged but has no GitHub Release, and its run didn't stop before publishing one. ${version} has all of its changes: approve if what was wrong with it is fixed`,
+    );
+  }
   for (const browser of ['chrome', 'firefox']) {
     const [before, after] = [released, built].map((directory) => JSON.parse(readFileSync(join(directory, browser, 'manifest.json'), 'utf8')));
     reasons.push(...accessChanges(before, after).map((change) => `In the ${browser} package, ${change}`));
@@ -288,9 +415,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [command, version = '', ...paths] = process.argv.slice(2);
   try {
     if (command === 'plan') {
-      const published = process.env.PUBLISHED?.split('\n').filter(Boolean);
-      if (!published?.length) throw new Error('Set PUBLISHED to the tags that have a GitHub Release, one per line.');
-      const { base, version: next, bump, finish } = plan(published);
+      const { base, version: next, bump, finish } = plan();
       console.log(`base=${base}\nversion=${next}\nbump=${bump}\nfinish=${finish}`);
     } else if (!VERSION.test(version)) {
       throw new Error('Usage: release.ts plan | prepare VERSION FILE | notes VERSION FILE | base VERSION | approval VERSION RELEASED BUILT');

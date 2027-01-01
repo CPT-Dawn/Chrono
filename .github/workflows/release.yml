@@ -7,12 +7,14 @@
 # runs CI on the release commit, builds it, moves main and the new tag to it,
 # and publishes the GitHub Release with GitHub's build attestation. Then it
 # sends the packages to both stores, and only ones with that attestation. A
-# release that a run tagged but didn't publish is finished first.
+# release that a run tagged, but stopped before publishing, is finished first.
 #
 # A major version first waits for the owner's approval in the "major-release"
 # environment. So does any release whose manifest asks for other permissions,
-# hosts or pages. The approval is for the commit it was asked for: if main has
-# moved by then, the run starts over and asks again.
+# hosts, pages or browser versions, and one that would bring back a version
+# whose GitHub Release is gone for any other reason than a stopped run. The
+# approval is for the commit it was asked for: if main has moved by then, the
+# run starts over and asks again.
 #
 # Every day it also asks the stores about the latest release: it sends what is
 # missing and opens an issue for what was rejected. To do that for any tag:
@@ -61,6 +63,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read # how the run that tagged a version ended
+      statuses: read # and which one it was
     outputs:
       release: ${{ steps.compare.outputs.release }}
       approval: ${{ steps.compare.outputs.approval }}
@@ -87,8 +91,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          PUBLISHED=$(gh release list --limit 1000 --json tagName,isDraft | jq -r '.[] | select(.isDraft | not) | .tagName')
-          export PUBLISHED
           bun scripts/release/release.ts plan | tee -a "$GITHUB_OUTPUT"
 
       - name: Go to the release to finish
@@ -129,7 +131,7 @@ jobs:
             exit 0
           fi
           if [ "$FINISH" = true ]; then
-            echo "v$VERSION was tagged but never published. This run finishes it." >> "$GITHUB_STEP_SUMMARY"
+            echo "v$VERSION is tagged but has no GitHub Release. This run finishes it." >> "$GITHUB_STEP_SUMMARY"
             bun scripts/release/release.ts notes "$VERSION" "$RUNNER_TEMP/notes.md"
           else
             echo "The packages have changed since v$BASE. Next: **$VERSION** ($BUMP)." >> "$GITHUB_STEP_SUMMARY"
@@ -171,6 +173,7 @@ jobs:
     permissions:
       contents: write
       actions: write # start over when main has moved
+      statuses: read # which run tagged a version
     outputs:
       sha: ${{ steps.commit.outputs.sha }}
     steps:
@@ -238,6 +241,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read # a rehearsal prepares the release here, as "prepare" does
+      statuses: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -261,6 +266,7 @@ jobs:
       - name: Make the release's changes here, for a rehearsal
         if: needs.prepare.outputs.sha == '' && needs.plan.outputs.finish != 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           bun scripts/release/release.ts prepare "$VERSION" "$RUNNER_TEMP/notes.md"
@@ -331,6 +337,7 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
           APPROVED: ${{ needs.approve.result }}
         run: |
+          mkdir "$RUNNER_TEMP/released" "$RUNNER_TEMP/built"
           base=$(bun scripts/release/release.ts base "$VERSION")
           gh release download "v$base" --pattern '*-chrome.zip' --pattern '*-firefox.zip' --dir "$RUNNER_TEMP/released"
           for browser in chrome firefox; do
@@ -386,11 +393,14 @@ jobs:
           if gh release view "$TAG" > /dev/null 2>&1; then
             # From an earlier attempt, which may have left it a draft.
             gh release upload "$TAG" "$RUNNER_TEMP"/release/packages/*.zip --clobber
-            gh release edit "$TAG" --draft=false
           else
             title="$(jq -r .name scripts/release/config.json) ${TAG#v}"
-            gh release create "$TAG" "$RUNNER_TEMP"/release/packages/*.zip --verify-tag --title "$title" --notes-file "$RUNNER_TEMP/release/notes/notes.md"
+            gh release create "$TAG" "$RUNNER_TEMP"/release/packages/*.zip --draft --verify-tag --title "$title" --notes-file "$RUNNER_TEMP/release/notes/notes.md"
           fi
+          # From here on, a missing release was deleted: release.ts looks for this
+          # before it finishes one without asking.
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" --silent -f state=success -f context=Published -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          gh release edit "$TAG" --draft=false
 
   stores:
     name: Stores
@@ -403,9 +413,11 @@ jobs:
     environment: stores
     permissions:
       contents: read
+      attestations: read # check where the packages were built
       id-token: write # sign in to Google without a stored key
     outputs:
       problems: ${{ steps.send.outputs.problems }}
+      unset: ${{ steps.send.outputs.unset }}
     env:
       GH_TOKEN: ${{ github.token }}
       GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
@@ -468,6 +480,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           NEEDS: ${{ toJSON(needs) }}
         run: |
@@ -498,6 +511,13 @@ jobs:
           fi
 
           case $(result stores) in
-            success) report "A store needs you" "$(jq -r '.stores.outputs.problems // ""' <<< "$NEEDS")" ;;
+            success)
+              report "A store needs you" "$(jq -r '.stores.outputs.problems // ""' <<< "$NEEDS")"
+              unset=$(jq -r '.stores.outputs.unset // ""' <<< "$NEEDS")
+              if [ -n "$unset" ]; then
+                unset+=$'\n\n'"Releases don't reach a store until its keys are [in the \"stores\" environment]($REPO_URL/settings/environments). This closes itself at the next daily check after that."
+              fi
+              report "A store has no keys yet" "$unset"
+              ;;
             failure | cancelled) report "A store needs you" "[This run]($RUN_URL) stopped before it was done with the stores. It tries again tomorrow." ;;
           esac

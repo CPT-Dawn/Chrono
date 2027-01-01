@@ -1,12 +1,12 @@
-import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readConfig } from '../scripts/release/release';
-import { makeRepo, NODE, readRoot } from './release-repo';
+import { makeRepo, NODE, readRoot, writeZip } from './release-repo';
 
-// release.yml's own shell runs here, with gh and bun replaced by stand-ins.
+// release.yml's own shell runs here. Only gh and bun are replaced by stand-ins.
 const workflow = readRoot('.github/workflows/release.yml');
 /** Each job's text, by its id. */
 const jobs: Record<string, string> = Object.fromEntries(
@@ -45,6 +45,26 @@ describe('the release setup', () => {
       expect(jobs[id], id).toContain('permissions:\n      contents: read\n');
       expect(jobs[id], id).not.toMatch(/: write|secrets\.|environment:/);
     }
+  });
+
+  it('builds what ships from no cache, which any run could have filled', () => {
+    const count = (part: string) => workflow.split(part).length - 1;
+    expect(count('uses: oven-sh/setup-bun@')).toBeGreaterThan(0);
+    expect(count('no-cache: true\n')).toBe(count('uses: oven-sh/setup-bun@'));
+    expect(count('package-manager-cache: false\n')).toBe(count('uses: actions/setup-node@'));
+    expect(workflow).not.toMatch(/actions\/cache|^\s*cache(-\w+)*:/m);
+  });
+
+  it('lets each job that runs release.ts read what it asks GitHub, and the stores job the attestations', () => {
+    const asking = jobsWith('scripts/release/release.ts');
+    expect(asking).toEqual(['plan', 'prepare', 'build', 'publish']);
+    for (const id of asking) {
+      for (const scope of ['contents', 'actions', 'statuses']) expect(jobs[id], id).toMatch(new RegExp(`^      ${scope}: (read|write)\\b`, 'm'));
+      // Every step that runs it has the token, from itself or from its job.
+      const [setup, ...steps] = jobs[id]!.split(/^      - /m);
+      for (const step of steps.filter((text) => text.includes('scripts/release/release.ts'))) expect(setup! + step, id).toContain('GH_TOKEN: ${{ github.token }}');
+    }
+    expect(jobs.stores).toMatch(/^      attestations: read\b/m);
   });
 
   it('gives the store keys to the last job alone, in the environment limited to main', () => {
@@ -151,18 +171,12 @@ describe('the steps', () => {
   const at = (...path: string[]) => join(temp, ...path);
   const lines = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(Boolean) : []);
   /** Every call of gh, as one line each. */
-  const calls = () => lines(at('gh.log'));
+  const calls = () => repo.calls();
   const output = () => lines(at('output'));
   const remote = (ref: string) => repo.git('ls-remote', 'origin', ref).split('\t')[0];
   const head = () => repo.git('rev-parse', 'HEAD').trim();
 
-  const command = (name: string, text: string) => {
-    mkdirSync(at('bin'), { recursive: true });
-    writeFileSync(at('bin', name), `#!/usr/bin/env bash\n${text}\n`);
-    chmodSync(at('bin', name), 0o755);
-  };
-  /** gh logs its arguments and answers with this shell, where $* is what was asked. */
-  const gh = (answer = '') => command('gh', `echo "$*" >> "${at('gh.log')}"\n${answer}`);
+  const gh = (answer = '') => repo.gh(answer);
 
   /** Runs a step the way GitHub does. */
   function run(job: string, step: string, env: Record<string, string> = {}) {
@@ -171,10 +185,10 @@ describe('the steps', () => {
       encoding: 'utf8',
       env: {
         ...repo.env,
-        PATH: `${at('bin')}:${process.env.PATH}`,
         RUNNER_TEMP: temp,
         GITHUB_OUTPUT: at('output'),
         GITHUB_STEP_SUMMARY: at('summary'),
+        GITHUB_SERVER_URL: 'https://github.com',
         GITHUB_REPOSITORY: 'o/r',
         GITHUB_RUN_ID: '7',
         ...env,
@@ -184,13 +198,8 @@ describe('the steps', () => {
   }
 
   const manifest = (extra: object = {}) => JSON.stringify({ permissions: ['storage'], ...extra });
-  /** A package, which here is only its manifest's text. The unzip below knows. */
-  const zip = (path: string, text: string) => {
-    mkdirSync(join(path, '..'), { recursive: true });
-    writeFileSync(path, text);
-  };
-  /** gh release download gives the last release's packages. */
-  const DOWNLOAD = `if [[ "$*" == "release download"* ]]; then dir="\${!#}"; mkdir -p "$dir"; cp "$(dirname "$0")"/../last/*.zip "$dir"; fi`;
+  /** A package, which here holds only its manifest. */
+  const zip = (path: string, text: string) => writeZip(path, { 'manifest.json': text });
 
   beforeEach(() => {
     repo = makeRepo();
@@ -199,15 +208,17 @@ describe('the steps', () => {
     repo.git('remote', 'add', 'origin', at('origin.git'));
     repo.git('push', '-q', 'origin', 'main', 'v1.2.3');
     // "bun run wxt build -b BROWSER" builds what the test put in new/. The scripts run in Node.
-    command(
+    repo.command(
       'bun',
-      `if [ "$1" = run ]; then mkdir -p ".output/$5-mv3"; cp "${temp}/new/$5.json" ".output/$5-mv3/manifest.json"; exit; fi
+      `if [ "$1" = install ]; then exit; fi
+if [ "$*" = "run build:firefox" ]; then mkdir -p .output/firefox-mv3; cp source.json .output/firefox-mv3/manifest.json; exit; fi
+if [ "$1" = run ]; then mkdir -p ".output/$5-mv3"; cp "${temp}/new/$5.json" ".output/$5-mv3/manifest.json"; exit; fi
 script=$1; shift
 exec node ${NODE.join(' ')} "${repo.scripts}/\${script#scripts/release/}" "$@"`,
     );
-    command('unzip', 'mkdir -p "$4"; cp "$2" "$4/manifest.json"'); // unzip -q FILE -d DIRECTORY
     for (const browser of ['chrome', 'firefox']) zip(at('last', `app-1.2.3-${browser}.zip`), manifest());
-    gh(DOWNLOAD);
+    // The last release's packages.
+    gh(`if [[ "$*" == "release download v1.2.3 "* ]]; then cp "${at('last')}"/*.zip "\${!#}"; fi`);
   });
   afterEach(() => {
     repo.remove();
@@ -242,10 +253,17 @@ exec node ${NODE.join(' ')} "${repo.scripts}/\${script#scripts/release/}" "$@"`,
     });
 
     it('finishes a tagged release whatever its packages are like', () => {
-      repo.change('package.json', '{\n  "name": "app",\n  "version": "1.2.4"\n}\n', 'chore(release): 1.2.4');
-      repo.git('tag', 'v1.2.4');
+      repo.tag('1.2.4');
+      repo.taggedBy({ conclusion: 'failure' });
       expect(compare(manifest(), manifest(), { FINISH: 'true' })).toEqual(['release=true', 'approval=false']);
-      expect(readFileSync(at('summary'), 'utf8')).toContain('tagged but never published');
+      expect(readFileSync(at('summary'), 'utf8')).toContain('tagged but has no GitHub Release');
+    });
+
+    it('asks first for a tagged release that someone may have deleted', () => {
+      repo.tag('1.2.4');
+      repo.taggedBy({ conclusion: 'success' }, 'Published');
+      expect(compare(manifest(), manifest(), { FINISH: 'true' })).toEqual(['release=true', 'approval=true']);
+      expect(readFileSync(at('summary'), 'utf8')).toContain('If you deleted it for a fault');
     });
 
     it('asks first for a major version', () => {
@@ -277,14 +295,45 @@ exec node ${NODE.join(' ')} "${repo.scripts}/\${script#scripts/release/}" "$@"`,
 
     it('takes the tagged commit to finish its release', () => {
       repo.change('src/a.ts', '2', 'fix: a stall');
-      repo.change('package.json', '{\n  "name": "app",\n  "version": "1.2.4"\n}\n', 'chore(release): 1.2.4');
-      repo.git('tag', 'v1.2.4');
-      const tagged = head();
+      const tagged = repo.tag('1.2.4');
       repo.change('src/a.ts', '3', 'feat: a timer');
       const result = commit({ FINISH: 'true' });
       expect(result.ok, result.log).toBe(true);
       expect(remote('release-next')).toBe(tagged);
       expect(readFileSync(at('notes.md'), 'utf8')).toContain('- A stall.');
+    });
+  });
+
+  describe('the reviewer check', () => {
+    it.each([
+      [[], false],
+      [[{ type: 'branch_policy' }], false],
+      [[{ type: 'branch_policy' }, { type: 'required_reviewers' }], true],
+    ])('with the protection rules %j passes: %s', (protection_rules, expected) => {
+      writeFileSync(at('environment.json'), JSON.stringify({ protection_rules }));
+      gh(`if [ "$2" = repos/o/r/environments/major-release ]; then jq -r "$4" "${at('environment.json')}"; fi`);
+      const result = run('approve', 'Check that someone had to approve');
+      expect(result.ok, result.log).toBe(expected);
+      if (!expected) expect(result.log).toContain('has no required reviewer');
+    });
+  });
+
+  describe('rebuilding the Firefox package from its sources', () => {
+    const rebuild = (built: string, source: string) => {
+      repo.write('.output/firefox-mv3/manifest.json', built);
+      writeZip(join(repo.dir, '.output', 'app-1.2.4-sources.zip'), { 'source.json': source });
+      return run('build', 'Rebuild the Firefox package from its sources');
+    };
+
+    it('passes the same package', () => {
+      const result = rebuild(manifest(), manifest());
+      expect(result.ok, result.log).toBe(true);
+    });
+
+    it('stops one that comes out different', () => {
+      const result = rebuild(manifest(), manifest({ name: 'b' }));
+      expect(result.ok).toBe(false);
+      expect(result.log).toContain('diff -r');
     });
   });
 
@@ -322,6 +371,16 @@ exec node ${NODE.join(' ')} "${repo.scripts}/\${script#scripts/release/}" "$@"`,
     it('stops a breaking change under a version that is not major', () => {
       repo.change('src/a.ts', '2', 'feat!: start over');
       expect(check(manifest(), { VERSION: '1.2.4', APPROVED: 'skipped' })).toBe(false);
+    });
+
+    it.each([
+      ['before', [], true],
+      ['after', ['Published'], false],
+    ])('in a run that tagged the version and stopped %s publishing, goes on: %s', (_, statuses, expected) => {
+      repo.change('src/a.ts', '2', 'fix: a stall');
+      repo.tag('1.2.4');
+      repo.taggedBy({ conclusion: null }, ...statuses);
+      expect(check(manifest(), { VERSION: '1.2.4', APPROVED: 'skipped', GITHUB_RUN_ID: '5' })).toBe(expected);
     });
 
     it('stops a major version whose commits say nothing', () => {
@@ -395,18 +454,35 @@ exec node ${NODE.join(' ')} "${repo.scripts}/\${script#scripts/release/}" "$@"`,
       repo.write('scripts/release/config.json', '{"name":"App"}');
       zip(at('release', 'packages', 'app-1.2.4-chrome.zip'), manifest());
     });
-    const publish = () => run('publish', 'Publish the GitHub Release', { TAG: 'v1.2.4' });
+    const publish = () => run('publish', 'Publish the GitHub Release', { TAG: 'v1.2.4', SHA: 'abc' });
+    /** The calls after the first, which asks whether the release is there. */
+    const steps = () => calls().slice(1).map((call) => call.split(' ').slice(0, 3).join(' '));
 
     it('creates it', () => {
       gh('if [[ "$*" == "release view"* ]]; then exit 1; fi');
       expect(publish().ok).toBe(true);
-      expect(calls().at(-1)).toMatch(/^release create v1\.2\.4 .*app-1\.2\.4-chrome\.zip --verify-tag --title App 1\.2\.4 --notes-file /);
+      expect(calls()[1]).toMatch(/^release create v1\.2\.4 .*app-1\.2\.4-chrome\.zip --draft --verify-tag --title App 1\.2\.4 --notes-file /);
+    });
+
+    // release.ts finishes a tag without a release only when this status isn't there.
+    it('marks the commit as published just before it publishes', () => {
+      gh('if [[ "$*" == "release view"* ]]; then exit 1; fi');
+      publish();
+      expect(steps()).toEqual(['release create v1.2.4', 'api repos/o/r/statuses/abc --silent', 'release edit v1.2.4']);
+      expect(calls()[2]).toContain('-f state=success -f context=Published ');
+      expect(calls()[3]).toBe('release edit v1.2.4 --draft=false');
+    });
+
+    it('publishes nothing that it could not mark', () => {
+      gh('if [[ "$*" == "release view"* || "$*" == *"/statuses/"* ]]; then exit 1; fi');
+      expect(publish().ok).toBe(false);
+      expect(steps()).not.toContain('release edit v1.2.4');
     });
 
     it('publishes the draft an earlier attempt left', () => {
       gh();
       expect(publish().ok).toBe(true);
-      expect(calls().slice(1).map((call) => call.split(' ').slice(0, 3).join(' '))).toEqual(['release upload v1.2.4', 'release edit v1.2.4']);
+      expect(steps()).toEqual(['release upload v1.2.4', 'api repos/o/r/statuses/abc --silent', 'release edit v1.2.4']);
       expect(calls().at(-1)).toContain('--draft=false');
     });
   });
@@ -414,10 +490,10 @@ exec node ${NODE.join(' ')} "${repo.scripts}/\${script#scripts/release/}" "$@"`,
   describe('telling the owner', () => {
     const ORDER = ['plan', 'approve', 'prepare', 'checks', 'build', 'publish', 'stores'];
     /** The issue calls of a run with these results, when OPEN is the open issue's number. */
-    const tell = (results: Record<string, string>, { problems = '', open = '' } = {}) => {
+    const tell = (results: Record<string, string>, { problems = '', unset = '', open = '' } = {}) => {
       gh(`if [[ "$*" == "issue list"* ]]; then echo "${open}"; fi`);
-      const needs = Object.fromEntries(ORDER.map((id) => [id, { result: results[id] ?? 'success', outputs: id === 'stores' ? { problems } : {} }]));
-      const result = run('report', 'Open, update or close the issues', { NEEDS: JSON.stringify(needs), RUN_URL: 'https://run', OWNER: 'owner' });
+      const needs = Object.fromEntries(ORDER.map((id) => [id, { result: results[id] ?? 'success', outputs: id === 'stores' ? { problems, unset } : {} }]));
+      const result = run('report', 'Open, update or close the issues', { NEEDS: JSON.stringify(needs), RUN_URL: 'https://run', REPO_URL: 'https://repo', OWNER: 'owner' });
       expect(result.ok, result.log).toBe(true);
       return calls().filter((call) => !call.startsWith('issue list'));
     };
@@ -429,7 +505,7 @@ exec node ${NODE.join(' ')} "${repo.scripts}/\${script#scripts/release/}" "$@"`,
 
     it('says nothing when all went well, and closes what was open', () => {
       expect(tell({ approve: 'skipped' })).toEqual([]);
-      expect(tell({ approve: 'skipped' }, { open: '3' }).map((call) => call.slice(0, 13))).toEqual(['issue close 3', 'issue close 3']);
+      expect(tell({ approve: 'skipped' }, { open: '3' }).map((call) => call.slice(0, 13))).toEqual(['issue close 3', 'issue close 3', 'issue close 3']);
     });
 
     it.each(['plan', 'prepare', 'checks', 'build', 'publish'].flatMap((job) => ['failure', 'cancelled'].map((result) => [job, result] as const)))(
@@ -455,6 +531,22 @@ exec node ${NODE.join(' ')} "${repo.scripts}/\${script#scripts/release/}" "$@"`,
       expect(tell({ plan: 'skipped' }, { problems: '- Firefox Add-ons: rejected' })).toEqual([
         'issue create --title A store needs you --body - Firefox Add-ons: rejected --assignee owner',
       ]);
+    });
+
+    it('keeps one issue for the stores without keys, until they are set', () => {
+      const unset = '- Firefox Add-ons: no credentials';
+      const first = tell({ plan: 'skipped' }, { unset });
+      expect(first[0]).toBe(`issue create --title A store has no keys yet --body ${unset}`);
+      expect(first.at(-1)).toMatch(/https:\/\/repo\/settings\/environments.* --assignee owner$/);
+      const next = tell({ plan: 'skipped' }, { unset, open: '4' }).slice(first.length);
+      expect(next).toContain(`issue edit 4 --body ${unset}`);
+      expect(next.join(' ')).not.toContain('issue create');
+      // One close for each kind of issue.
+      expect(tell({ plan: 'skipped' }, { open: '4' }).slice(first.length + next.length).map((call) => call.slice(0, 13))).toEqual(['issue close 4', 'issue close 4']);
+    });
+
+    it('leaves that issue alone when the stores job did not get there', () => {
+      expect(tell({ plan: 'skipped', stores: 'failure' }, { open: '4' }).join(' ')).not.toContain('close');
     });
   });
 });
