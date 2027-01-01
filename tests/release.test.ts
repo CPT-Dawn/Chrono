@@ -300,6 +300,18 @@ describe('the release setup', () => {
     expect(jobs['approve-major']).toContain('environment: major-release\n');
   });
 
+  it('checks and builds the release commit, not main', () => {
+    const ci = read('.github/workflows/ci.yml');
+    const count = (text: string, part: string) => text.split(part).length - 1;
+    expect(jobs.checks).toContain('sha: ${{ needs.prepare.outputs.sha }}');
+    for (const [text, sha] of [[ci, 'inputs.sha'], [jobs.build!, 'needs.prepare.outputs.sha']] as const) {
+      const checkouts = count(text, 'uses: actions/checkout@');
+      expect(checkouts).toBeGreaterThan(0);
+      expect(count(text, `ref: \${{ ${sha} && 'release-next' || '' }}`)).toBe(checkouts);
+      expect(count(text, 'run: test "$(git rev-parse HEAD)" = "$SHA"')).toBe(checkouts);
+    }
+  });
+
   it('attests the packages before it tags, and tags before it publishes', () => {
     const order = ['uses: actions/attest@', 'git push --atomic', 'gh release create'].map((step) => jobs.publish!.indexOf(step));
     expect(order[0]).toBeGreaterThan(0);

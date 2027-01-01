@@ -183,7 +183,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      ref: ${{ needs.prepare.outputs.sha }}
+      sha: ${{ needs.prepare.outputs.sha }}
 
   build:
     name: Build
@@ -198,9 +198,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.sha }} # empty in a rehearsal: this commit
+          ref: ${{ needs.prepare.outputs.sha && 'release-next' || '' }} # empty in a rehearsal: this commit
           fetch-depth: 0
           persist-credentials: false
+      - name: Check that this is the release
+        if: needs.prepare.outputs.sha
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: package.json
@@ -228,7 +233,8 @@ jobs:
           bun run wxt zip -b firefox --mv3
           bun run web-ext lint -s .output/firefox-mv3
           name=$(jq -r .name package.json)
-          for kind in chrome firefox sources; do ls -l ".output/$name-$VERSION-$kind.zip"; done
+          mkdir "$RUNNER_TEMP/packages"
+          for kind in chrome firefox sources; do cp -v ".output/$name-$VERSION-$kind.zip" "$RUNNER_TEMP/packages"; done
 
       # Firefox's reviewers do this, and reject a package that comes out different.
       - name: Rebuild the Firefox package from its sources
@@ -241,7 +247,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages
-          path: .output/*.zip
+          path: ${{ runner.temp }}/packages/*.zip
           if-no-files-found: error
 
   publish:
