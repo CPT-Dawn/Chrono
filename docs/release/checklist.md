@@ -1,12 +1,11 @@
 # Release checklist
 
-Run this yourself before publishing to the Chrome Web Store or Firefox Add-ons. Do every check in both **Chrome** and **Firefox**, using the builds `bun run package` makes: load `.output/chrome-mv3` unpacked in `chrome://extensions`, and `.output/firefox-mv3/manifest.json` as a temporary add-on in `about:debugging`.
+Patch and minor versions release themselves once their checks pass (`.github/workflows/release.yml`). Run this yourself before you approve a **major** version, whose run waits for you on GitHub. Do every check in both **Chrome** and **Firefox**, using the builds `bun run package` makes: load `.output/chrome-mv3` unpacked in `chrome://extensions`, and `.output/firefox-mv3/manifest.json` as a temporary add-on in `about:debugging`.
 
 ## Before you start
 
 - [ ] `bun run typecheck` and `bun run test` pass.
 - [ ] `bun run package` succeeds and `web-ext lint` reports 0 errors.
-- [ ] The version in `package.json` is the one being released.
 - [ ] These seven chrono.cptdawn.dev URLs are live and go where they should:
   - [ ] https://chrono.cptdawn.dev/ (homepage)
   - [ ] https://chrono.cptdawn.dev/welcome
@@ -43,7 +42,5 @@ YouTube serves two players, legacy and Delhi (the redesign). Check both where yo
 
 ## Publish
 
-- [ ] Chrome Web Store: upload `chrono-<version>-chrome.zip`, with the listing text from [store-listing.md](store-listing.md).
-- [ ] Firefox Add-ons: upload `chrono-<version>-firefox.zip` and `chrono-<version>-sources.zip`, with the same listing text.
-- [ ] Publish the draft GitHub release for the `v<version>` tag, with the three zips attached, once both stores show the new version.
-- [ ] On a first store listing, set its URL (and reviews URL) in the website's `config.js`, so the homepage stops saying "Coming soon".
+- [ ] Approve the waiting run. It tags the release, publishes it on GitHub with the three zips, and sends them to both stores.
+- [ ] If the listing text in [store-listing.md](store-listing.md) changed, change it in both stores by hand. The workflow never touches it.

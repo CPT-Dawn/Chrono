@@ -1,0 +1,7 @@
+{
+  "name": "Chrono",
+  "repo": "CPT-Dawn/Chrono",
+  "chromeId": "albpnoibahehboglkghilhljilchnfbo",
+  "firefoxId": "chrono@cptdawn.dev",
+  "reviewerNotes": "Chrono is built with WXT. To rebuild this package from the sources zip, with Bun 1.5.0 and Node.js 26: bun install --frozen-lockfile && bun run build:firefox. The result is in .output/firefox-mv3. Chrono collects no data."
+}
