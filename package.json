@@ -24,10 +24,10 @@
     "icons": "bun scripts/icons.ts"
   },
   "devDependencies": {
-    "@fontsource/roboto": "^6.0.0",
+    "@fontsource/roboto": "^6.0.1",
     "@testing-library/dom": "^10.4.2",
     "@types/node": "^26.6.12",
-    "happy-dom": "^21.0.3",
+    "happy-dom": "^21.0.4",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2",
     "web-ext": "^10.10.0",
